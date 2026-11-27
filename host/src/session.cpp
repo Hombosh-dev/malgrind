@@ -264,12 +264,12 @@ bool Session::send_command(const Command& cmd) {
 }
 
 bool Session::agent_start(std::uint16_t rate_hz, std::uint32_t analyses) {
-    if (!send_command(Command{kCmdStart, rate_hz, analyses})) return false;
     auto_started_ = true;
-    return true;
+    return send_command(Command{kCmdStart, rate_hz, analyses});
 }
 
 bool Session::agent_stop() {
+    auto_started_ = true;
     return send_command(Command{kCmdStop, 0, 0});
 }
 

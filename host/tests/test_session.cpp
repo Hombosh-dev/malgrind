@@ -352,6 +352,52 @@ void v2_hello_autostart_heap_tasks_and_replay() {
     fs::remove_all(root);
 }
 
+void v2_stop_from_initially_sampling_stays_stopped() {
+    const auto root = fresh("malgrind_session_stop_initial");
+    RunStore store(root / "runs");
+    Events ev;
+    auto source = std::make_unique<MemorySource>("v2-stop");
+    auto* src = source.get();
+    auto writer = store.create({.name = "v2-stop", .settings = RunSettings{.rate_hz = 997}});
+    auto session = Session::live(std::move(source), std::move(writer), {}, root / "project", ev.sink());
+
+    const std::uint32_t adv_caps = kCapSamples | kCapHeap | kCapTasks;
+    HelloPayload sampling{
+        .seq = 1,
+        .arch = Arch::Xtensa,
+        .ncores = 2,
+        .cpu_hz = 160'000'000,
+        .agent_ver = 2,
+        .caps = adv_caps,
+        .state = 1,
+        .rate_hz = 997,
+        .analyses = adv_caps,
+    };
+    src->push(make_hello_frame(sampling));
+    src->push(make_stream(1));
+    assert(wait_for([&] { return session->agent_state() == 1; }));
+    assert(decode_commands(src->written()).empty());
+
+    assert(session->agent_stop());
+    HelloPayload stopped = sampling;
+    stopped.seq = 2;
+    stopped.state = 0;
+    stopped.analyses = 0;
+    src->push(make_hello_frame(stopped));
+    assert(wait_for([&] { return session->agent_state() == 0; }));
+
+    // A subsequent sleeping HELLO beacon must not trigger auto-start after explicit STOP.
+    stopped.seq = 3;
+    src->push(make_hello_frame(stopped));
+    std::this_thread::sleep_for(30ms);
+    assert(session->agent_state() == 0);
+    const auto cmds = decode_commands(src->written());
+    assert(cmds.size() == 1 && cmds[0].cmd == kCmdStop);
+
+    session.reset();
+    fs::remove_all(root);
+}
+
 void v2_memcheck_allocs_errors_and_replay() {
     const auto root = fresh("malgrind_session_memcheck");
     RunStore store(root / "runs");
@@ -497,6 +543,7 @@ int main() {
     survives_a_broken_disk();
     large_run_notice_emitted_once();
     v2_hello_autostart_heap_tasks_and_replay();
+    v2_stop_from_initially_sampling_stays_stopped();
     v2_memcheck_allocs_errors_and_replay();
 #ifndef _WIN32
     pty_serial_records_live();
