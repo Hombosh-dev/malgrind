@@ -533,23 +533,27 @@ std::optional<Invocation> esptool(const fs::path& pio, const fs::path& home, con
 }
 
 std::optional<std::string> parse_chip(std::string_view out) {
-    constexpr std::string_view key = "Chip is ";
-    const auto at = out.find(key);
-    if (at == std::string_view::npos) return std::nullopt;
-    const auto start = at + key.size();
-    auto end = out.find_first_of("\r\n", start);
-    if (end == std::string_view::npos) end = out.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(out[end - 1]))) --end;
-    if (end == start) return std::nullopt;
-    return std::string(out.substr(start, end - start));
+    for (const std::string_view key : {"Chip is ", "Chip type:"}) {
+        const auto at = out.find(key);
+        if (at == std::string_view::npos) continue;
+        auto start = at + key.size();
+        while (start < out.size() && (out[start] == ' ' || out[start] == '\t')) ++start;
+        auto end = out.find_first_of("\r\n", start);
+        if (end == std::string_view::npos) end = out.size();
+        while (end > start && std::isspace(static_cast<unsigned char>(out[end - 1]))) --end;
+        if (end > start) return std::string(out.substr(start, end - start));
+    }
+    return std::nullopt;
 }
 
 std::optional<std::string> parse_mac(std::string_view out) {
-    constexpr std::string_view key = "MAC: ";
+    constexpr std::string_view key = "MAC:";
     const auto at = out.find(key);
     if (at == std::string_view::npos) return std::nullopt;
-    const auto text = out.substr(at + key.size(), 17);
-    if (text.size() != 17) return std::nullopt;
+    auto start = at + key.size();
+    while (start < out.size() && (out[start] == ' ' || out[start] == '\t')) ++start;
+    if (out.size() - start < 17) return std::nullopt;
+    const auto text = out.substr(start, 17);
     std::string mac;
     for (std::size_t i = 0; i < 17; ++i) {
         if (i % 3 == 2) {
@@ -564,10 +568,11 @@ std::optional<std::string> parse_mac(std::string_view out) {
 }
 
 std::optional<std::uint32_t> parse_flash_size(std::string_view out) {
-    constexpr std::string_view key = "Detected flash size: ";
+    constexpr std::string_view key = "Detected flash size:";
     const auto at = out.find(key);
     if (at == std::string_view::npos) return std::nullopt;
     auto rest = out.substr(at + key.size());
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
     std::uint32_t n = 0;
     std::size_t digits = 0;
     while (digits < rest.size() && std::isdigit(static_cast<unsigned char>(rest[digits])) && digits < 5)

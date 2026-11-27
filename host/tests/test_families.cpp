@@ -286,15 +286,18 @@ void agent_commands_preview_and_write() {
 void esptool_parsing_and_agent_image() {
     assert(parse_mac("MAC: 24:0a:c4:AA:bb:0C") == "24-0a-c4-aa-bb-0c");
     assert(parse_mac("Chip is ESP32\nMAC: 24:0a:c4:aa:bb:0c\nUploading stub...\n") == "24-0a-c4-aa-bb-0c");
+    assert(parse_mac("MAC:                c4:d8:d5:94:94:48\n") == "c4-d8-d5-94-94-48");
     assert(!parse_mac("no mac here") && !parse_mac("MAC: 24:0a:c4") && !parse_mac("MAC: zz:0a:c4:aa:bb:0c"));
 
     assert(parse_flash_size("Detected flash size: 4MB") == 4u * 1024 * 1024);
     assert(parse_flash_size("Device: 4016\nDetected flash size: 16MB\n") == 16u * 1024 * 1024);
+    assert(parse_flash_size("Detected flash size:    4MB\n") == 4u * 1024 * 1024);
     assert(parse_flash_size("Detected flash size: 512KB") == 512u * 1024);
     assert(!parse_flash_size("Detected flash size: Unknown") && !parse_flash_size("") && !parse_flash_size("Detected flash size: 4GB"));
 
     assert(parse_chip("Chip is ESP32-D0WD-V3 (revision v3.1)\r\nMAC: 24:0a:c4:aa:bb:0c\r\n") == "ESP32-D0WD-V3 (revision v3.1)");
-    assert(!parse_chip("no chip here") && !parse_chip("Chip is   \n"));
+    assert(parse_chip("Chip type:          ESP32-D0WD-V3 (revision v3.1)\n") == "ESP32-D0WD-V3 (revision v3.1)");
+    assert(!parse_chip("no chip here") && !parse_chip("Chip is   \n") && !parse_chip("Chip type:   \n"));
 
     const auto root = fresh("malgrind_families_img");
     write(root / "agent_v1.bin", std::string("\xe9\x03junk") + std::string(kEsp32AgentMarker) + "\0more");
