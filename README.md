@@ -216,7 +216,7 @@ file (the C++ engine reads `VERSION` when it is built), and CI checks that they 
 ```bash
 node scripts/version.mjs set 0.2.0          # or 0.2.0-rc.1 for a pre-release
 git commit -am "release 0.2.0"
-git tag v0.2.0 && git push --follow-tags
+git tag -a v0.2.0 -m "0.2.0" && git push --follow-tags   # annotated: --follow-tags skips plain tags
 ```
 
 Pushing the tag starts `.github/workflows/release.yml`: it verifies that the tag matches `v` + `VERSION`, builds the Linux
