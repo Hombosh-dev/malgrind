@@ -280,6 +280,9 @@ int main() {
                                             kLeakIndirect, kLeakIndirect, kLeakDefinite, kLeakPossible};
         for (std::size_t i = 0; i < kBlocks; ++i) assert(blocks[i].state == want[i]);
         assert(blocks[2].min_ref == at(2, 1) && blocks[7].min_ref == at(7, 2) && blocks[3].min_ref == 0);
+        // who reached a block: the root word, the word inside block 0, the interior holder; a lost block has no one
+        assert(blocks[0].ref_from == reinterpret_cast<std::uintptr_t>(&roots[0]) && blocks[1].ref_from == at(0));
+        assert(blocks[7].ref_from == at(1, 1) && blocks[3].ref_from == 0);
 
         // Nothing is a root: everything is lost, and only what nothing else points at is definite.
         leak_scan(blocks, kBlocks, nullptr, 0, work);

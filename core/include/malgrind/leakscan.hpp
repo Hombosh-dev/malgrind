@@ -20,6 +20,7 @@ struct ScanBlock {
     std::uintptr_t addr = 0;    // start of the user region
     std::uintptr_t size = 0;
     std::uintptr_t min_ref = 0; // out: lowest interior pointer that reached it (0 if none)
+    std::uintptr_t ref_from = 0; // out: address of the word that reached it first (0 if none): why is it not lost?
     std::uint8_t state = 0;     // in: 0. out: kLeak*
 };
 
