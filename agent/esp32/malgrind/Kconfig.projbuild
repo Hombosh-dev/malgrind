@@ -29,9 +29,9 @@ menu "malgrind agent"
     config MALGRIND_LEAKSCAN_WHY
         bool "Log why the newest 64-byte blocks are not lost (leak scan debugging)"
         depends on MALGRIND_MEMCHECK
-        default y
+        default n
         help
-            For the first scans, prints which word reached the newest 64-byte blocks, so a leak the scan misses can be
-            explained. Temporary: becomes opt-in once the scan is verified on hardware.
+            For the first scans, prints which word reached the newest 64-byte blocks (the block that holds it, or the
+            part of .data/.bss), so a leak the scan misses can be explained.
 
 endmenu

@@ -129,6 +129,8 @@ The sidebar switches between views (depending on agent capabilities) alongside *
     they are summed in the scan line. Allocations from before profiling started have no stack and are only counted.
     Allocator frames (`malloc`, `heap_caps_*`) are cut from the stacks, so the location is your code. Limits: dead stack
     slots can keep a block reachable (a missed leak, never a false one); only the internal heap is scanned, not PSRAM.
+    `firmware/esp32_leaks/` leaks on purpose (and keeps some memory that must not show up): its header lists the expected rows.
+    **Scan now** asks the agent for a scan at once.
   - **Errors** list showing allocation failures (`alloc_failed` with requested size and stack), periodic heap corruption
     (`heap_corrupt` from `heap_caps_check_integrity_all(false)`), and `stack_overflow` wire events if emitted by a target port.
   - **Dropped events banner:** if target ring buffers overflow during a burst, `kErrEventsDropped` reports the dropped event
