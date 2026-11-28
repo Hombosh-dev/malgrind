@@ -235,6 +235,7 @@ private:
         if (cmd == "probe_run") return probe_run(req);
         if (cmd == "agent_start") return agent_start_command(req);
         if (cmd == "agent_stop") return agent_stop_command();
+        if (cmd == "agent_scan") return agent_scan_command();
         if (cmd == "stop") {
             set_session(nullptr);
             return json::object();
@@ -369,6 +370,14 @@ private:
         }
         const auto session = current();
         if (!session || !session->live() || !session->agent_start(rate_hz, analyses)) {
+            throw std::runtime_error("no run is live");
+        }
+        return json::object();
+    }
+
+    json agent_scan_command() {
+        const auto session = current();
+        if (!session || !session->live() || !session->agent_scan()) {
             throw std::runtime_error("no run is live");
         }
         return json::object();

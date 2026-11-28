@@ -90,6 +90,7 @@ inline constexpr std::uint8_t kErrEventsDropped = 4;
 inline constexpr std::uint8_t kCmdStart = 1;
 inline constexpr std::uint8_t kCmdStop = 2;
 inline constexpr std::uint8_t kCmdHello = 3;
+inline constexpr std::uint8_t kCmdScan = 4; // leak scan now (twice, a moment apart, so the result is already confirmed)
 
 inline constexpr std::size_t kHeaderSize = 4 + 2 + 31;
 inline constexpr std::size_t kMaxFrameSize =

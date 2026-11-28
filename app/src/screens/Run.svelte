@@ -424,7 +424,18 @@
       {:else if view === 'tasks'}
         <Tasks data={tasks} />
       {:else}
-        <Memcheck data={memcheck} />
+        <Memcheck
+          data={memcheck}
+          onScan={live
+            ? async () => {
+                try {
+                  await sidecar.call('agent_scan');
+                } catch (e) {
+                  error = String(e instanceof Error ? e.message : e);
+                }
+              }
+            : undefined}
+        />
       {/if}
     </main>
   </div>

@@ -1046,6 +1046,7 @@ void v2_probe_memory_tasks_and_commands() {
     assert(no_live_start["ok"] == false && contains(no_live_start["error"], "no run is live"));
     const auto no_live_stop = h.call({{"cmd", "agent_stop"}});
     assert(no_live_stop["ok"] == false && contains(no_live_stop["error"], "no run is live"));
+    assert(h.call({{"cmd", "agent_scan"}})["ok"] == false);
 
     // Probe detects a sleeping v2 HELLO beacon with its caps and state == 0.
     const std::uint32_t v2_caps = malgrind::kCapSamples | malgrind::kCapHeap | malgrind::kCapTasks;
@@ -1170,6 +1171,9 @@ void v2_probe_memory_tasks_and_commands() {
     assert(cmds[1].cmd == malgrind::kCmdStop);
     assert(cmds[2].cmd == malgrind::kCmdStart && cmds[2].rate_hz == 250 &&
            cmds[2].analyses == (malgrind::kCapSamples | malgrind::kCapHeap));
+    assert(h.call({{"cmd", "agent_scan"}})["ok"]);
+    const auto with_scan = decode_commands(h.source()->written());
+    assert(with_scan.size() == 4 && with_scan[3].cmd == malgrind::kCmdScan);
 
     const auto live_snap = h.call({{"cmd", "snapshot"}, {"window_s", 0}})["result"];
     assert(live_snap["stats"]["caps"] == v2_caps && live_snap["stats"]["agent_state"] == 1);
@@ -1179,6 +1183,7 @@ void v2_probe_memory_tasks_and_commands() {
     assert(h.call({{"cmd", "open"}, {"run", run_id}})["ok"]);
     assert(h.call({{"cmd", "agent_start"}, {"rate_hz", 500}})["ok"] == false);
     assert(h.call({{"cmd", "agent_stop"}})["ok"] == false);
+    assert(h.call({{"cmd", "agent_scan"}})["ok"] == false);
     assert(h.call({{"cmd", "memory"}, {"window_s", 0}})["result"] == mem_all);
     assert(h.call({{"cmd", "tasks"}, {"window_s", 0}})["result"] == tasks_all);
     assert(h.call({{"cmd", "snapshot"}, {"window_s", 0}})["result"] == live_snap);

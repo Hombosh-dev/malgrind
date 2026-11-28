@@ -50,6 +50,7 @@
 //   memcheck {at_ms?}                      -> {leaks: [{kind, stack, count, bytes, oldest_ms}], scan, errors: [{t_ms, code, kind, arg, name, stack}], dropped, live_bytes, live_allocs}
 //   agent_start {rate_hz?, analyses?}      -> {}   sends a START command to the live agent
 //   agent_stop                             -> {}   sends a STOP command to the live agent
+//   agent_scan                             -> {}   asks the live agent for a leak scan now (the result arrives as the next memcheck)
 //   diff {a, b, core?}                     -> {a, b, total_a, total_b, functions, tree}
 //   export {run?, format, path, core?, window_s?, at_ms?} -> {bytes}   format = "folded" | "speedscope"; window_s defaults to 0
 //   write_file {path, base64}              -> {bytes}   decodes strict base64 and writes raw bytes to `path`

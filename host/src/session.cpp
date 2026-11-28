@@ -275,6 +275,10 @@ bool Session::agent_start(std::uint16_t rate_hz, std::uint32_t analyses) {
     return true;
 }
 
+bool Session::agent_scan() {
+    return send_command(Command{kCmdScan, 0, 0});
+}
+
 bool Session::agent_stop() {
     return send_command(Command{kCmdStop, 0, 0});
 }

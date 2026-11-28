@@ -14,8 +14,23 @@
 
   interface Props {
     data: MemcheckData | null;
+    /** Ask the live agent for a scan now; undefined when the run is not live. */
+    onScan?(): Promise<void>;
   }
-  let { data }: Props = $props();
+  let { data, onScan }: Props = $props();
+
+  // The button waits a little: the agent answers within a second or so, and a double click would scan twice.
+  let scanning = $state(false);
+  async function scanNow() {
+    if (!onScan || scanning) return;
+    scanning = true;
+    try {
+      await onScan();
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    } finally {
+      scanning = false;
+    }
+  }
 
   interface ColumnSpec {
     key: LeakSortKey;
@@ -134,7 +149,20 @@
       </div>
     </div>
 
-    <p class="muted scan-line">{scanLine}</p>
+    <div class="scan-row">
+      <p class="muted scan-line">{scanLine}</p>
+      {#if onScan}
+        <button
+          type="button"
+          class="btn small"
+          disabled={scanning}
+          onclick={scanNow}
+          title="Scans the target's memory now instead of waiting for the next periodic scan. It can make the target drop a few samples for a moment, and it does not stop your program."
+        >
+          {scanning ? 'Scanning...' : 'Scan now'}
+        </button>
+      {/if}
+    </div>
 
     {#if data.dropped > 0}
       <div class="dropped-banner" role="status">
@@ -328,6 +356,12 @@
   }
   .metric-val.bad {
     color: var(--danger);
+  }
+  .scan-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
   .scan-line {
     margin: 0;

@@ -41,7 +41,8 @@ constexpr uart_port_t kUart = UART_NUM_0;
 constexpr std::uint32_t kFlushMs = 250;
 constexpr std::uint32_t kStatsMs = 1000;
 constexpr std::uint32_t kHelloMs = 1000;
-constexpr std::uint32_t kScanMs = 5000; // leak scan period (memcheck builds)
+constexpr std::uint32_t kScanMs = 5000;  // leak scan period (memcheck builds)
+constexpr std::uint32_t kScanGapMs = 100; // between the two scans of a requested one
 constexpr std::uint32_t kPollMs = 50;
 constexpr std::uint16_t kAgentVersion = 2;
 constexpr std::uint16_t kMinRateHz = 10;
@@ -609,6 +610,7 @@ void flusher_task(void*) {
     std::uint16_t alloc_seq = 0;
     std::uint16_t error_seq = 0;
     std::uint16_t scan_seq = 0;
+    bool scan_now = false;
     bool heap_corrupt_reported = false;
 #endif
     std::uint32_t flush_cycles = 0;
@@ -699,6 +701,12 @@ void flusher_task(void*) {
                         send_hello(hello_seq++, sampling, analyses);
                         break;
                     }
+                    case kCmdScan: {
+#if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
+                        scan_now = true;
+#endif
+                        break;
+                    }
                     case kCmdHello: {
                         last_hello = xTaskGetTickCount();
                         send_hello(hello_seq++, sampling, analyses);
@@ -737,10 +745,15 @@ void flusher_task(void*) {
                 last_stats = now;
             }
 #if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
-            if ((analyses & kCapAllocs) && elapsed_ms(now, last_scan) >= kScanMs) {
-                run_leak_scan(scan_seq++, elapsed_ms(now, sampling_start));
+            if ((analyses & kCapAllocs) && (scan_now || elapsed_ms(now, last_scan) >= kScanMs)) {
+                if (scan_now) { // asked for: twice, so a leak is confirmed at once instead of at the next periodic scan
+                    run_leak_scan(scan_seq++, elapsed_ms(now, sampling_start));
+                    vTaskDelay(pdMS_TO_TICKS(kScanGapMs));
+                }
+                run_leak_scan(scan_seq++, elapsed_ms(xTaskGetTickCount(), sampling_start));
                 last_scan = xTaskGetTickCount();
             }
+            scan_now = false;
 #endif
         } else {
             if (elapsed_ms(now, last_hello) >= kHelloMs) {
