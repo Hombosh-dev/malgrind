@@ -68,6 +68,7 @@ inline constexpr std::uint8_t kKindHeap = 2;
 inline constexpr std::uint8_t kKindTasks = 3;
 inline constexpr std::uint8_t kKindAllocs = 4;
 inline constexpr std::uint8_t kKindError = 5;
+inline constexpr std::uint8_t kKindLeaks = 6;
 inline constexpr std::uint8_t kKindCommand = 16;
 
 inline constexpr std::uint32_t kCapSamples = 1u << 0;
@@ -135,6 +136,24 @@ struct AllocEvent {
     std::uint32_t pcs[kMaxDepth]{};
 };
 
+// One lost or possibly-lost block of a reachability scan (see leakscan.hpp). A scan is sent as several parts that
+// share `seq`; the one with `last` set ends it.
+struct LeakEntry {
+    std::uint32_t addr{};
+    std::uint32_t size{};
+    std::uint32_t min_ref{}; // lowest interior pointer to it (possibly lost only)
+    std::uint8_t cls{};      // kLeakDefinite / kLeakIndirect / kLeakPossible
+};
+
+struct LeakPart {
+    std::uint16_t seq{};
+    std::uint32_t t_ms{};
+    bool last{};
+    std::uint32_t blocks{};          // live heap blocks the scan looked at
+    std::uint32_t reachable_bytes{}; // bytes in blocks that are still reachable
+    std::uint32_t lost_total{};      // entries in the whole scan
+};
+
 struct ErrorEvent {
     std::uint16_t seq{};
     std::uint32_t t_ms{};
@@ -154,6 +173,8 @@ std::size_t encode_tasks(std::uint8_t* dst, std::size_t cap, std::uint16_t seq, 
                          std::uint32_t total_runtime, const TaskSample* tasks, std::size_t n) noexcept;
 std::size_t encode_allocs(std::uint8_t* dst, std::size_t cap, std::uint16_t seq,
                           const AllocEvent* events, std::size_t n) noexcept;
+std::size_t encode_leaks(std::uint8_t* dst, std::size_t cap, const LeakPart& part, const LeakEntry* entries,
+                          std::size_t n) noexcept;
 std::size_t encode_error(std::uint8_t* dst, std::size_t cap, const ErrorEvent& err) noexcept;
 
 struct Entry {

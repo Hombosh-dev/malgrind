@@ -3,6 +3,7 @@
 // Decoder for the malgrind wire frame (layout documented in core/include/malgrind/profiler.hpp).
 
 #include "malgrind/command.hpp"
+#include "malgrind/profiler.hpp"
 #include "malgrind/target_info.hpp"
 
 #include <cstdint>
@@ -94,7 +95,17 @@ struct AgentError {
     std::vector<std::uint32_t> pcs;
 };
 
-using AgentMessage = std::variant<Hello, HeapStats, TaskStats, AllocBatch, AgentError>;
+struct LeakScanPart {
+    std::uint16_t seq{}; // the scan these entries belong to
+    std::uint32_t t_ms{};
+    bool last{};
+    std::uint32_t blocks{};
+    std::uint32_t reachable_bytes{};
+    std::uint32_t lost_total{};
+    std::vector<malgrind::LeakEntry> entries;
+};
+
+using AgentMessage = std::variant<Hello, HeapStats, TaskStats, AllocBatch, AgentError, LeakScanPart>;
 
 using malgrind::Command;
 

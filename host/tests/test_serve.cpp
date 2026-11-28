@@ -254,7 +254,7 @@ void attach_snapshot_stop() {
     assert(h.call({{"cmd", "memory"}})["result"] == json({{"regions", json::array()}}));
     assert(h.call({{"cmd", "tasks"}})["result"] == json({{"tasks", json::array()}}));
     assert(h.call({{"cmd", "memcheck"}})["result"] ==
-           json({{"leaks", json::array()}, {"errors", json::array()}, {"dropped", 0}, {"live_bytes", 0}, {"live_allocs", 0}}));
+           json({{"leaks", json::array()}, {"scan", nullptr}, {"errors", json::array()}, {"dropped", 0}, {"live_bytes", 0}, {"live_allocs", 0}}));
 
     auto runs = h.runs();
     assert(runs.size() == 1 && runs[0]["id"] == id && runs[0]["live"] == true);
@@ -1041,7 +1041,7 @@ void v2_probe_memory_tasks_and_commands() {
     assert(h.call({{"cmd", "memory"}})["result"] == json({{"regions", json::array()}}));
     assert(h.call({{"cmd", "tasks"}})["result"] == json({{"tasks", json::array()}}));
     assert(h.call({{"cmd", "memcheck"}})["result"] ==
-           json({{"leaks", json::array()}, {"errors", json::array()}, {"dropped", 0}, {"live_bytes", 0}, {"live_allocs", 0}}));
+           json({{"leaks", json::array()}, {"scan", nullptr}, {"errors", json::array()}, {"dropped", 0}, {"live_bytes", 0}, {"live_allocs", 0}}));
     const auto no_live_start = h.call({{"cmd", "agent_start"}, {"rate_hz", 500}});
     assert(no_live_start["ok"] == false && contains(no_live_start["error"], "no run is live"));
     const auto no_live_stop = h.call({{"cmd", "agent_stop"}});
@@ -1192,6 +1192,7 @@ void v2_memcheck_rpc() {
 
     const json empty_mc = {
         {"leaks", json::array()},
+        {"scan", nullptr},
         {"errors", json::array()},
         {"dropped", 0},
         {"live_bytes", 0},
@@ -1227,6 +1228,13 @@ void v2_memcheck_rpc() {
         {.op = 0, .t_ms = 15000, .addr = 0x3f803000, .size = 50, .depth = 1, .pcs = {0x400d4000}},
     };
     h.source()->push(make_allocs_frame(2, allocs));
+    // Two scans: both lost 0x3f801000 (200 bytes, at 1 s); 0x3f803000 (50 bytes, at 15 s) only in the second.
+    const malgrind::LeakEntry first_scan[] = {{.addr = 0x3f801000, .size = 200, .min_ref = 0, .cls = malgrind::kLeakDefinite}};
+    const malgrind::LeakEntry second_scan[] = {first_scan[0],
+                                               {.addr = 0x3f803000, .size = 50, .min_ref = 0x3f803004, .cls = malgrind::kLeakPossible}};
+    h.source()->push(make_leaks_frame(0, 16000, first_scan));
+    h.source()->push(make_leaks_frame(1, 21000, second_scan));
+    h.source()->push(make_leaks_frame(2, 26000, second_scan));
 
     malgrind::ErrorEvent err_oom{
         .seq = 3,
@@ -1255,37 +1263,30 @@ void v2_memcheck_rpc() {
     assert(wait_for([&] {
         const auto mc = h.call({{"cmd", "memcheck"}});
         return mc["ok"] && mc["result"]["live_allocs"] == 2 && mc["result"]["dropped"] == 4 &&
-               mc["result"]["errors"].size() == 1;
+               mc["result"]["errors"].size() == 1 && !mc["result"]["scan"].is_null() && mc["result"]["scan"]["t_ms"] == 26000;
     }));
 
-    // Default leak_age_s=30 at max_t_ms=15000 -> both live allocs are "possibly".
-    const auto mc_default = h.call({{"cmd", "memcheck"}})["result"];
-    assert(mc_default["live_bytes"] == 250 && mc_default["live_allocs"] == 2 && mc_default["dropped"] == 4);
-    assert(mc_default["leaks"][0]["kind"] == "possibly" && mc_default["leaks"][0]["bytes"] == 200);
-    assert(mc_default["leaks"][1]["kind"] == "possibly" && mc_default["leaks"][1]["bytes"] == 50);
-    assert(mc_default["errors"][0]["kind"] == "alloc_failed" && mc_default["errors"][0]["arg"] == 8192);
+    // The newest scan (26 s) is confirmed by the one before it: both blocks were lost in the last two scans.
+    const auto mc_now = h.call({{"cmd", "memcheck"}})["result"];
+    assert(mc_now["live_bytes"] == 250 && mc_now["live_allocs"] == 2 && mc_now["dropped"] == 4);
+    assert(mc_now["scan"]["confirmed"] == true && mc_now["scan"]["lost"] == 2);
+    assert(mc_now["leaks"].size() == 2);
+    assert(mc_now["leaks"][0]["kind"] == "definitely" && mc_now["leaks"][0]["bytes"] == 200);
+    assert(mc_now["leaks"][1]["kind"] == "possibly" && mc_now["leaks"][1]["bytes"] == 50);
+    assert(mc_now["errors"][0]["kind"] == "alloc_failed" && mc_now["errors"][0]["arg"] == 8192);
 
-    // Custom leak_age_s=10 -> 1000ms allocation (age 14s >= 10s) becomes "definitely".
-    const auto mc_age10 = h.call({{"cmd", "memcheck"}, {"leak_age_s", 10}})["result"];
-    assert(mc_age10["leaks"][0]["kind"] == "definitely" && mc_age10["leaks"][0]["bytes"] == 200);
-    assert(mc_age10["leaks"][1]["kind"] == "possibly" && mc_age10["leaks"][1]["bytes"] == 50);
-
-    // Scrubbing at_ms=3000 with leak_age_s=2 shows state before the free at 5000ms.
-    const auto mc_scrub = h.call({{"cmd", "memcheck"}, {"at_ms", 3000}, {"leak_age_s", 2}})["result"];
-    assert(mc_scrub["live_bytes"] == 300 && mc_scrub["live_allocs"] == 2 && mc_scrub["errors"].empty());
-    assert(mc_scrub["leaks"][0]["kind"] == "definitely" && mc_scrub["leaks"][0]["bytes"] == 200);
-    assert(mc_scrub["leaks"][1]["kind"] == "possibly" && mc_scrub["leaks"][1]["bytes"] == 100);
-
-    // Invalid leak_age_s is rejected cleanly.
-    assert(h.call({{"cmd", "memcheck"}, {"leak_age_s", -1}})["ok"] == false);
-    assert(h.call({{"cmd", "memcheck"}, {"leak_age_s", "10"}})["ok"] == false);
-    assert(h.call({{"cmd", "memcheck"}, {"leak_age_s", 1.5}})["ok"] == false);
+    // Scrubbing at_ms=21000 uses the scans up to then: 0x3f803000 was lost once only, so it is not listed yet.
+    const auto mc_scrub = h.call({{"cmd", "memcheck"}, {"at_ms", 21000}})["result"];
+    assert(mc_scrub["scan"]["t_ms"] == 21000 && mc_scrub["leaks"].size() == 1 && mc_scrub["leaks"][0]["bytes"] == 200);
+    // Before the first scan there is none.
+    const auto mc_early = h.call({{"cmd", "memcheck"}, {"at_ms", 3000}})["result"];
+    assert(mc_early["scan"].is_null() && mc_early["leaks"].empty() && mc_early["live_bytes"] == 300);
 
     // Stop and open replay -> memcheck reports match live.
     assert(h.call({{"cmd", "stop"}})["ok"]);
     assert(h.call({{"cmd", "open"}, {"run", run_id}})["ok"]);
-    assert(h.call({{"cmd", "memcheck"}, {"leak_age_s", 10}})["result"] == mc_age10);
-    assert(h.call({{"cmd", "memcheck"}, {"at_ms", 3000}, {"leak_age_s", 2}})["result"] == mc_scrub);
+    assert(h.call({{"cmd", "memcheck"}})["result"] == mc_now);
+    assert(h.call({{"cmd", "memcheck"}, {"at_ms", 21000}})["result"] == mc_scrub);
     assert(h.call({{"cmd", "stop"}})["ok"]);
 }
 

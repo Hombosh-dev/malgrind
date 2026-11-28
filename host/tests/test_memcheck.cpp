@@ -1,4 +1,5 @@
-// LeakTracker and Symbolizer stack_names self-check: alloc/free replay, leak age, steady-state churn, scrubbing, errors.
+// LeakTracker and Symbolizer stack_names self-check: alloc/free replay, scan confirmation and join, allocator-frame trimming, errors.
+#include "malgrind/leakscan.hpp"
 #include "malgrind/profiler.hpp"
 #include "memcheck.hpp"
 #include "os/paths.hpp"
@@ -29,12 +30,24 @@ AllocRecord make_free(std::uint32_t t_ms, std::uint32_t addr) {
     return AllocRecord{.op = 1, .t_ms = t_ms, .addr = addr, .size = 0, .pcs = {}};
 }
 
+LeakScanPart scan_part(std::uint16_t seq, std::uint32_t t_ms, bool last, std::uint32_t lost_total,
+                       std::vector<LeakEntry> entries) {
+    return LeakScanPart{.seq = seq, .t_ms = t_ms, .last = last, .blocks = 40, .reachable_bytes = 9000,
+                        .lost_total = lost_total, .entries = std::move(entries)};
+}
+
+void add_scan(LeakTracker& tracker, std::uint16_t seq, std::uint32_t t_ms, std::vector<LeakEntry> entries) {
+    const auto n = static_cast<std::uint32_t>(entries.size());
+    tracker.add_scan(scan_part(seq, t_ms, true, n, std::move(entries)));
+}
+
 void empty_and_basic_alloc_free() {
     Symbolizer sym({}, {});
     LeakTracker tracker(sym);
 
     assert(json::parse(tracker.json()) ==
-           json({{"leaks", json::array()}, {"errors", json::array()}, {"dropped", 0}, {"live_bytes", 0}, {"live_allocs", 0}}));
+           json({{"leaks", json::array()}, {"scan", nullptr}, {"errors", json::array()}, {"dropped", 0},
+                 {"live_bytes", 0}, {"live_allocs", 0}}));
 
     // Alloc + matching free clears live state; unmatched free is ignored cleanly.
     tracker.add_allocs({.seq = 1,
@@ -43,135 +56,85 @@ void empty_and_basic_alloc_free() {
                             make_free(200, 0x3f801000),
                             make_free(250, 0x3f809999),
                         }});
-
     const auto after_free = json::parse(tracker.json());
-    assert(after_free["leaks"].empty() && after_free["errors"].empty());
-    assert(after_free["dropped"] == 0 && after_free["live_bytes"] == 0 && after_free["live_allocs"] == 0);
+    assert(after_free["live_bytes"] == 0 && after_free["live_allocs"] == 0);
 
-    // Scrubbing back before the free (at_ms = 150) reveals the live allocation.
+    // Scrubbing back before the free (at_ms = 150) reveals the live allocation. Live is not a leak without a scan.
     const auto before_free = json::parse(tracker.json(150ms));
-    assert(before_free["live_bytes"] == 256 && before_free["live_allocs"] == 1);
-    assert(before_free["leaks"].size() == 1);
-    assert(before_free["leaks"][0]["kind"] == "possibly");
-    assert(before_free["leaks"][0]["count"] == 1 && before_free["leaks"][0]["bytes"] == 256);
-    assert(before_free["leaks"][0]["oldest_ms"] == 100);
-    assert(before_free["leaks"][0]["stack"] == json::array({"0x400d1fff", "0x400d1000"}));
+    assert(before_free["live_bytes"] == 256 && before_free["live_allocs"] == 1 && before_free["leaks"].empty());
 }
 
-void leak_age_grouping_and_sorting() {
+void a_leak_needs_two_scans_and_a_known_allocation() {
     Symbolizer sym({}, {});
     LeakTracker tracker(sym);
-
-    // Stack A: 2 leaks, oldest at 1000ms, total 384 bytes -> at 31000ms age is 30000ms (>= 30s) -> "definitely".
-    // Stack B: 1 leak at 1000ms, 512 bytes -> "definitely", larger bytes so sorts before Stack A.
-    // Stack C: 1 leak at 5000ms, 1024 bytes -> at 31000ms age is 26000ms (< 30s) -> "possibly", sorts after "definitely".
     tracker.add_allocs({.seq = 1,
                         .records = {
-                            make_alloc(1000, 0x1000, 128, {0x400d1000}),
-                            make_alloc(2000, 0x1080, 256, {0x400d1000}),
-                            make_alloc(1000, 0x2000, 512, {0x400d2000}),
-                            make_alloc(5000, 0x3000, 1024, {0x400d3000}),
-                            // Short-lived allocation that advances max_t_ms_ to 31000ms and frees itself.
-                            make_alloc(30900, 0x4000, 64, {0x400d4000}),
-                            make_free(31000, 0x4000),
+                            make_alloc(100, 0x1000, 128, {0x400d1000}),
+                            make_alloc(150, 0x1100, 64, {0x400d1000}), // same call site as 0x1000
+                            make_alloc(200, 0x2000, 64, {0x400d2000}),
+                            make_alloc(300, 0x3000, 32, {0x400d3000}),
                         }});
+    const LeakEntry a{0x1000, 128, 0, kLeakDefinite}, a2{0x1100, 64, 0, kLeakDefinite};
+    const LeakEntry b{0x2000, 64, 0, kLeakIndirect}, untracked{0x9000, 16, 0, kLeakDefinite};
+    const LeakEntry c{0x3000, 32, 0x3008, kLeakPossible};
+    add_scan(tracker, 0, 1000, {a, a2, b, untracked});
+    add_scan(tracker, 1, 6000, {a, a2, b, untracked, c}); // c is lost in this scan only
+
+    // At 5 s there is one scan: nothing is confirmed yet.
+    const auto first = json::parse(tracker.json(5000ms));
+    assert(first["leaks"].empty() && first["scan"]["t_ms"] == 1000 && first["scan"]["confirmed"] == false);
+    assert(first["scan"]["blocks"] == 40 && first["scan"]["reachable_bytes"] == 9000);
 
     const auto res = json::parse(tracker.json());
-    assert(res["live_allocs"] == 4 && res["live_bytes"] == (128 + 256 + 512 + 1024));
-    assert(res["leaks"].size() == 3);
+    assert(res["scan"]["t_ms"] == 6000 && res["scan"]["confirmed"] == true);
+    assert(res["scan"]["lost"] == 5 && res["scan"]["untracked"] == 1);
+    assert(res["live_allocs"] == 4);
+    assert(res["leaks"].size() == 2); // c was lost once only; the untracked block has no stack
+    // Definitely first: two blocks from one call site make one row.
+    assert(res["leaks"][0]["kind"] == "definitely" && res["leaks"][0]["count"] == 2 && res["leaks"][0]["bytes"] == 192);
+    assert(res["leaks"][0]["oldest_ms"] == 100 && res["leaks"][0]["stack"] == json::array({"0x400d1000"}));
+    assert(res["leaks"][1]["kind"] == "indirectly" && res["leaks"][1]["bytes"] == 64);
 
-    // First: Stack B ("definitely", 512 bytes)
-    assert(res["leaks"][0]["kind"] == "definitely" && res["leaks"][0]["bytes"] == 512 && res["leaks"][0]["count"] == 1);
-    assert(res["leaks"][0]["oldest_ms"] == 1000 && res["leaks"][0]["stack"] == json::array({"0x400d2000"}));
+    // c is lost in the next scan too: possibly lost sorts last.
+    add_scan(tracker, 2, 11000, {a, a2, b, untracked, c});
+    const auto later = json::parse(tracker.json());
+    assert(later["leaks"].size() == 3 && later["leaks"][2]["kind"] == "possibly" && later["leaks"][2]["bytes"] == 32);
 
-    // Second: Stack A ("definitely", 384 bytes, count 2, oldest 1000ms)
-    assert(res["leaks"][1]["kind"] == "definitely" && res["leaks"][1]["bytes"] == 384 && res["leaks"][1]["count"] == 2);
-    assert(res["leaks"][1]["oldest_ms"] == 1000 && res["leaks"][1]["stack"] == json::array({"0x400d1000"}));
-
-    // Third: Stack C ("possibly", 1024 bytes, age 26s < 30s)
-    assert(res["leaks"][2]["kind"] == "possibly" && res["leaks"][2]["bytes"] == 1024 && res["leaks"][2]["count"] == 1);
-    assert(res["leaks"][2]["oldest_ms"] == 5000 && res["leaks"][2]["stack"] == json::array({"0x400d3000"}));
-
-    // Boundary: at_ms = 30999ms -> age of Stack A/B is 29999ms (< 30000ms) -> all "possibly", sorted by bytes desc.
-    const auto boundary = json::parse(tracker.json(30999ms));
-    assert(boundary["leaks"][0]["kind"] == "possibly" && boundary["leaks"][0]["bytes"] == 1024);
-    assert(boundary["leaks"][1]["kind"] == "possibly" && boundary["leaks"][1]["bytes"] == 512);
-    assert(boundary["leaks"][2]["kind"] == "possibly" && boundary["leaks"][2]["bytes"] == 384);
-
-    // Custom leak_age_s = 25s -> Stack C (age 26s) also becomes "definitely", sorting first due to 1024 bytes.
-    const auto custom_age = json::parse(tracker.json(std::nullopt, 25));
-    assert(custom_age["leaks"][0]["kind"] == "definitely" && custom_age["leaks"][0]["bytes"] == 1024);
-    assert(custom_age["leaks"][1]["kind"] == "definitely" && custom_age["leaks"][1]["bytes"] == 512);
-    assert(custom_age["leaks"][2]["kind"] == "definitely" && custom_age["leaks"][2]["bytes"] == 384);
+    // A block freed since the previous scan is no leak.
+    tracker.add_allocs({.seq = 2, .records = {make_free(11500, 0x2000)}});
+    add_scan(tracker, 3, 16000, {a, a2, c});
+    const auto freed = json::parse(tracker.json());
+    assert(freed["leaks"].size() == 2 && freed["live_allocs"] == 3);
 }
 
-void steady_state_top_n_filtering() {
+void an_interior_pointer_to_an_aligned_block_is_no_leak() {
     Symbolizer sym({}, {});
     LeakTracker tracker(sym);
+    // The agent scans [0x4000, +120); the allocation the program got (and keeps) is 0x4008.
+    tracker.add_allocs({.seq = 1, .records = {make_alloc(100, 0x4008, 100, {0x400d1000})}});
+    const LeakEntry e{0x4000, 120, 0x4008, kLeakPossible};
+    add_scan(tracker, 0, 1000, {e});
+    add_scan(tracker, 1, 6000, {e});
+    assert(json::parse(tracker.json())["leaks"].empty());
+}
 
-    AllocBatch batch{.seq = 1, .records = {}};
-    std::uint32_t next_addr = 0x10000;
+void scans_arrive_in_parts_and_broken_ones_are_dropped() {
+    Symbolizer sym({}, {});
+    LeakTracker tracker(sym);
+    tracker.add_allocs({.seq = 1, .records = {make_alloc(1, 0x1000, 8, {0x400d1000}), make_alloc(1, 0x2000, 8, {0x400d2000})}});
+    const LeakEntry a{0x1000, 8, 0, kLeakDefinite}, b{0x2000, 8, 0, kLeakDefinite};
 
-    // Create 3 completely-freed stacks with massive churn (live_count == 0); they must NOT crowd out live steady-state stacks.
-    for (std::uint32_t s = 0; s < 3; ++s) {
-        const std::vector<std::uint32_t> pcs{0x400e0000u + s * 0x10u};
-        for (int i = 0; i < 50; ++i) {
-            const auto addr = next_addr;
-            next_addr += 16;
-            batch.records.push_back(make_alloc(100, addr, 32, pcs));
-            batch.records.push_back(make_free(101, addr));
-        }
-    }
+    tracker.add_scan(scan_part(0, 1000, false, 2, {a}));
+    tracker.add_scan(scan_part(0, 1000, true, 2, {b})); // two parts, one scan
+    tracker.add_scan(scan_part(1, 6000, false, 2, {a}));
+    tracker.add_scan(scan_part(1, 6000, true, 2, {})); // a part went missing: 1 of 2 entries
+    auto res = json::parse(tracker.json());
+    assert(res["scan"]["t_ms"] == 1000 && res["leaks"].empty());
 
-    // Create 6 stacks that each have 1 old live allocation (t=500) AND freed_count = 10, 9, 8, 7, 6, 5 (>= live_count).
-    // Top 5 (freed_count 10..6) enter steady-state -> "possibly"; the 6th (freed_count 5) -> "definitely".
-    for (std::uint32_t s = 0; s < 6; ++s) {
-        const std::vector<std::uint32_t> pcs{0x400d1000u + s * 0x100u};
-        const std::uint32_t live_addr = next_addr;
-        next_addr += 16;
-        batch.records.push_back(make_alloc(500, live_addr, 64 + s, pcs));
-        const int frees = 10 - static_cast<int>(s);
-        for (int f = 0; f < frees; ++f) {
-            const auto addr = next_addr;
-            next_addr += 16;
-            batch.records.push_back(make_alloc(600, addr, 32, pcs));
-            batch.records.push_back(make_free(700, addr));
-        }
-    }
-
-    // Create 1 stack with freed_count = 2 < live_count = 3 -> NOT steady-state -> "definitely".
-    {
-        const std::vector<std::uint32_t> pcs{0x400d9000};
-        for (int f = 0; f < 2; ++f) {
-            const auto addr = next_addr;
-            next_addr += 16;
-            batch.records.push_back(make_alloc(500, addr, 16, pcs));
-            batch.records.push_back(make_free(600, addr));
-        }
-        for (int k = 0; k < 3; ++k) {
-            batch.records.push_back(make_alloc(500, next_addr, 100, pcs));
-            next_addr += 16;
-        }
-    }
-
-    // Advance max_t_ms_ beyond 30s.
-    batch.records.push_back(make_alloc(35000, next_addr, 16, {0x400d9999}));
-    batch.records.push_back(make_free(35001, next_addr));
-
-    tracker.add_allocs(batch);
-    const auto res = json::parse(tracker.json());
-    assert(res["leaks"].size() == 7);
-
-    // First two must be the two "definitely" leaks: 0x400d9000 (300 bytes) and the 6th steady stack 0x400d1500 (69 bytes).
-    assert(res["leaks"][0]["kind"] == "definitely" && res["leaks"][0]["bytes"] == 300 &&
-           res["leaks"][0]["stack"] == json::array({"0x400d9000"}));
-    assert(res["leaks"][1]["kind"] == "definitely" && res["leaks"][1]["bytes"] == 69 &&
-           res["leaks"][1]["stack"] == json::array({"0x400d1500"}));
-
-    // Remaining 5 must be "possibly" (top-5 steady-state churners).
-    for (std::size_t i = 2; i < 7; ++i) {
-        assert(res["leaks"][i]["kind"] == "possibly");
-    }
+    tracker.add_scan(scan_part(2, 6000, false, 2, {a}));
+    tracker.add_scan(scan_part(2, 6000, true, 2, {b}));
+    res = json::parse(tracker.json());
+    assert(res["scan"]["t_ms"] == 6000 && res["scan"]["confirmed"] == true && res["leaks"].size() == 2);
 }
 
 void errors_and_dropped_events() {
@@ -211,7 +174,7 @@ void errors_and_dropped_events() {
     assert(scrubbed["dropped"] == 12);
 }
 
-void symbolized_and_inlined_stacks() {
+void symbolized_inlined_and_allocator_frames() {
     const auto root = fs::canonical(fs::temp_directory_path()) / "malgrind_test_memcheck_sym";
     fs::remove_all(root);
     fs::create_directories(root);
@@ -226,25 +189,34 @@ void symbolized_and_inlined_stacks() {
         out << "0x400d1000=helper_inline\n";
         out << "0x400d1000=worker\n";
         out << "0x400d1fff=app_main\n";
+        // the allocator sits at the leaf of what the agent's hook captures
+        out << "0x400a0000=heap_caps_aligned_alloc_base\n";
+        out << "0x400a0fff=heap_caps_malloc\n";
+        out << "0x400a1fff=malloc\n";
+        out << "0x400a2fff=app_work\n";
+        out << "0x400a3fff=app_main\n";
     }
 
     Symbolizer sym(elf, tool);
     LeakTracker tracker(sym);
 
+    const std::vector<std::uint32_t> inlined{0x400d1000, 0x400d2000};
+    const std::vector<std::uint32_t> via_malloc{0x400a0000, 0x400a1000, 0x400a2000, 0x400a3000, 0x400a4000};
     tracker.add_allocs({.seq = 1,
                         .records = {
-                            make_alloc(100, 0x3f801000, 128, {0x400d1000, 0x400d2000}),
-                            make_alloc(35000, 0x3f802000, 64, {0x400d1000, 0x400d2000}),
-                            make_free(35100, 0x3f802000),
+                            make_alloc(100, 0x3f801000, 128, inlined),
+                            make_alloc(100, 0x3f802000, 64, via_malloc),
                         }});
-    tracker.add_error({2, 35200, kErrAllocFailed, 512, "app", {0x400d1000, 0x400d2000}});
+    tracker.add_error({2, 35200, kErrAllocFailed, 512, "app", via_malloc});
+    const LeakEntry a{0x3f801000, 128, 0, kLeakDefinite}, b{0x3f802000, 64, 0, kLeakDefinite};
+    add_scan(tracker, 0, 1000, {a, b});
+    add_scan(tracker, 1, 6000, {a, b});
 
     const auto res = json::parse(tracker.json());
-    const auto expected_stack = json::array({"app_main", "worker", "helper_inline"});
-    assert(res["leaks"].size() == 1);
-    assert(res["leaks"][0]["kind"] == "possibly"); // 1 freed >= 1 live (steady-state)
-    assert(res["leaks"][0]["stack"] == expected_stack);
-    assert(res["errors"].size() == 1 && res["errors"][0]["stack"] == expected_stack);
+    assert(res["leaks"].size() == 2);
+    assert(res["leaks"][0]["stack"] == json::array({"app_main", "worker", "helper_inline"}));
+    assert(res["leaks"][1]["stack"] == json::array({"app_main", "app_work"})); // malloc and below are gone
+    assert(res["errors"].size() == 1 && res["errors"][0]["stack"] == json::array({"app_main", "app_work"}));
     assert(sym.stack_names(std::array<std::uint32_t, 2>{0x400d1000, 0x400d2000}) ==
            (std::vector<std::string>{"app_main", "worker", "helper_inline"}));
 
@@ -255,9 +227,10 @@ void symbolized_and_inlined_stacks() {
 
 int main() {
     empty_and_basic_alloc_free();
-    leak_age_grouping_and_sorting();
-    steady_state_top_n_filtering();
+    a_leak_needs_two_scans_and_a_known_allocation();
+    an_interior_pointer_to_an_aligned_block_is_no_leak();
+    scans_arrive_in_parts_and_broken_ones_are_dropped();
     errors_and_dropped_events();
-    symbolized_and_inlined_stacks();
+    symbolized_inlined_and_allocator_frames();
     std::puts("memcheck ok");
 }

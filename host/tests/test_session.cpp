@@ -384,6 +384,11 @@ void v2_memcheck_allocs_errors_and_replay() {
         {.op = 0, .t_ms = 35000, .addr = 0x3f803000, .size = 128, .depth = 1, .pcs = {0x400d4000}},
     };
     src->push(make_allocs_frame(2, allocs));
+    // 0x3f801000 is lost in both scans (definitely), 0x3f803000 (35 s) is held by a lost block (indirectly).
+    const LeakEntry lost[] = {{.addr = 0x3f801000, .size = 256, .min_ref = 0, .cls = kLeakDefinite},
+                              {.addr = 0x3f803000, .size = 128, .min_ref = 0, .cls = kLeakIndirect}};
+    src->push(make_leaks_frame(0, 36000, lost));
+    src->push(make_leaks_frame(1, 41000, lost));
 
     ErrorEvent err_corrupt{
         .seq = 3,
@@ -411,19 +416,22 @@ void v2_memcheck_allocs_errors_and_replay() {
 
     assert(wait_for([&] {
         const auto mc = json::parse(session->memcheck_json());
-        return mc["live_allocs"] == 2 && mc["dropped"] == 9 && mc["errors"].size() == 1;
+        return mc["live_allocs"] == 2 && mc["dropped"] == 9 && mc["errors"].size() == 1 && !mc["scan"].is_null() &&
+               mc["scan"]["t_ms"] == 41000;
     }));
 
     const auto mc_live = json::parse(session->memcheck_json());
     assert(mc_live["live_bytes"] == 384 && mc_live["live_allocs"] == 2 && mc_live["dropped"] == 9);
     assert(mc_live["leaks"].size() == 2);
     assert(mc_live["leaks"][0]["kind"] == "definitely" && mc_live["leaks"][0]["bytes"] == 256);
-    assert(mc_live["leaks"][1]["kind"] == "possibly" && mc_live["leaks"][1]["bytes"] == 128);
+    assert(mc_live["leaks"][1]["kind"] == "indirectly" && mc_live["leaks"][1]["bytes"] == 128);
+    assert(mc_live["scan"]["confirmed"] == true && mc_live["scan"]["reachable_bytes"] == 12000);
     assert(mc_live["errors"][0]["kind"] == "heap_corrupt" && mc_live["errors"][0]["name"] == "heap_check");
 
     // Scrubbing before the free at 2000ms shows both 0x3f801000 and 0x3f802000 live and no errors yet.
     const auto mc_early = json::parse(session->memcheck_json(1500ms));
     assert(mc_early["live_allocs"] == 2 && mc_early["live_bytes"] == 320 && mc_early["errors"].empty());
+    assert(mc_early["leaks"].empty() && mc_early["scan"].is_null()); // no scan yet at 1.5 s
 
     const std::string id = session->run_id();
     src->close();
