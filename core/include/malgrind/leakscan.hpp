@@ -19,6 +19,7 @@ inline constexpr std::uint8_t kLeakPossible = 3;  // reachable only through poin
 struct ScanBlock {
     std::uintptr_t addr = 0;    // start of the user region
     std::uintptr_t size = 0;
+    std::uintptr_t scan_from = 0; // in: read the block's words only from here (a stack's live part); 0 = all of it
     std::uintptr_t min_ref = 0; // out: lowest interior pointer that reached it (0 if none)
     std::uintptr_t ref_from = 0; // out: address of the word that reached it first (0 if none): why is it not lost?
     std::uint8_t state = 0;     // in: 0. out: kLeak*

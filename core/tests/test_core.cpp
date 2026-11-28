@@ -293,6 +293,25 @@ int main() {
         assert(blocks[0].state == kLeakReachable && blocks[2].state == kLeakPossible);
     }
 
+    // scan_from: a block's dead part (a stack below its pointer) is not read
+    {
+        static std::uintptr_t arena[16];
+        static std::uintptr_t roots[1];
+        std::memset(arena, 0, sizeof arena);
+        roots[0] = reinterpret_cast<std::uintptr_t>(&arena[0]);                // block 0 is reachable
+        arena[1] = reinterpret_cast<std::uintptr_t>(&arena[8]);                // its first half points at block 1
+        arena[5] = reinterpret_cast<std::uintptr_t>(&arena[12]);               // its second half points at block 2
+        ScanBlock blocks[3];
+        blocks[0] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[0]), .size = 8 * sizeof(std::uintptr_t),
+                     .scan_from = reinterpret_cast<std::uintptr_t>(&arena[4])}; // only the second half is live
+        blocks[1] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[8]), .size = 4 * sizeof(std::uintptr_t)};
+        blocks[2] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[12]), .size = 4 * sizeof(std::uintptr_t)};
+        std::uint16_t work[3];
+        const ScanRange range{reinterpret_cast<std::uintptr_t>(roots), reinterpret_cast<std::uintptr_t>(roots + 1)};
+        leak_scan(blocks, 3, &range, 1, work);
+        assert(blocks[0].state == kLeakReachable && blocks[2].state == kLeakReachable && blocks[1].state == kLeakDefinite);
+    }
+
     // CommandParser: framing, chunking, resync on false/overlapping MLC1, bad header/CRC, back-to-back
     {
         auto make_cmd_frame = [](std::uint8_t cmd, std::uint16_t rate_hz, std::uint32_t analyses) {

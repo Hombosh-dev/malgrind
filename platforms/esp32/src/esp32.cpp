@@ -320,9 +320,15 @@ void run_leak_scan(std::uint16_t seq, std::uint32_t t_ms) {
     auto* tx = base + tx_at;
     auto* handles = reinterpret_cast<std::uintptr_t*>(base + handles_at);
 
-    HeapFill fill{blocks, cap, 0, reinterpret_cast<std::uintptr_t>(mem) + sizeof(PoisonHead)};
+    HeapFill fill{blocks, cap, 0, reinterpret_cast<std::uintptr_t>(mem)}; // `mem` is the user address: this buffer is not one of the blocks
     heap_caps_walk(MALLOC_CAP_INTERNAL, walk_fill, &fill);
     std::sort(blocks, blocks + fill.n, [](const ScanBlock& a, const ScanBlock& b) { return a.addr < b.addr; });
+
+    // This task's stack: only what is live (from this frame up) is read; the dead part below keeps old pointers, such as
+    // the block addresses the heap walk just passed through here.
+    const auto sp = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    const auto after = std::upper_bound(blocks, blocks + fill.n, sp, [](std::uintptr_t v, const ScanBlock& x) { return v < x.addr; });
+    if (after != blocks && sp < (after - 1)->addr + (after - 1)->size) (after - 1)->scan_from = sp;
 
     // Roots: .data and .bss (minus the agent's own buffers), and the task handles (a TCB is only linked into kernel
     // lists by pointers into it, and it owns the task's stack, where the only pointer to a block may be a local variable).
