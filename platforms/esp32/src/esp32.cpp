@@ -18,13 +18,19 @@
 
 #if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
 #include "malgrind/events.hpp"
+#include "malgrind/leakscan.hpp"
 #include "freertos/portmacro.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+
+#if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
+extern "C" char _data_start, _data_end, _bss_start, _bss_end; // linker symbols: the static RAM that roots the leak scan
+#endif
 
 namespace {
 
@@ -35,6 +41,8 @@ constexpr uart_port_t kUart = UART_NUM_0;
 constexpr std::uint32_t kFlushMs = 250;
 constexpr std::uint32_t kStatsMs = 1000;
 constexpr std::uint32_t kHelloMs = 1000;
+constexpr std::uint32_t kScanMs = 5000;  // leak scan period (memcheck builds)
+constexpr std::uint32_t kScanGapMs = 100; // between the two scans of a requested one
 constexpr std::uint32_t kPollMs = 50;
 constexpr std::uint16_t kAgentVersion = 2;
 constexpr std::uint16_t kMinRateHz = 10;
@@ -242,6 +250,96 @@ void check_heap_integrity(std::uint16_t& error_seq, std::uint32_t t_ms, bool& he
         heap_corrupt_reported = false;
     }
 }
+
+// Reachability scan of the internal heap (see core/include/malgrind/leakscan.hpp), run from flusher_task only.
+// Heap poisoning (forced on by sdkconfig.memcheck) puts a head in front of every user block: {canary, alloc_size}.
+struct PoisonHead {
+    std::uint32_t canary;
+    std::size_t alloc_size;
+};
+constexpr std::uint32_t kHeadCanary = 0xABBA1234u; // HEAD_CANARY_PATTERN of IDF's multi_heap_poisoning.c
+constexpr std::size_t kScanSlack = 32;             // blocks allocated between the two walks
+constexpr std::size_t kScanPartEntries = 32;
+constexpr std::size_t kScanMaxLost = 1024;
+
+struct HeapFill {
+    ScanBlock* out;
+    std::size_t cap;
+    std::size_t n;
+    std::uintptr_t skip; // the scan's own buffer
+};
+
+bool walk_count(walker_heap_into_t, walker_block_info_t block, void* user) {
+    if (block.used) ++*static_cast<std::size_t*>(user);
+    return true;
+}
+
+bool walk_fill(walker_heap_into_t, walker_block_info_t block, void* user) {
+    auto& fill = *static_cast<HeapFill*>(user);
+    if (!block.used || block.size < sizeof(PoisonHead) || fill.n >= fill.cap) return true;
+    const auto* head = static_cast<const PoisonHead*>(block.ptr);
+    const auto user_addr = reinterpret_cast<std::uintptr_t>(block.ptr) + sizeof(PoisonHead);
+    if (head->canary != kHeadCanary || head->alloc_size > block.size || user_addr == fill.skip) return true;
+    fill.out[fill.n++] = ScanBlock{.addr = user_addr, .size = head->alloc_size};
+    return true;
+}
+
+void run_leak_scan(std::uint16_t seq, std::uint32_t t_ms) {
+    static TaskStatus_t tasks[kMaxRawTasks]{};
+    static std::uintptr_t handles[kMaxRawTasks]{};
+    static std::uint8_t tx[512]{};
+    static LeakEntry part[kScanPartEntries]{};
+    static_assert(sizeof(tx) >= 4 + 2 + 2 + 21 + kScanPartEntries * 13 + 4);
+
+    const unsigned core = static_cast<unsigned>(xPortGetCoreID());
+    if (core >= kMaxCores) return;
+    HookGuard guard(g_hook_depth[core]); // the scan's own allocations are not events
+
+    std::size_t used = 0;
+    heap_caps_walk(MALLOC_CAP_INTERNAL, walk_count, &used);
+    const std::size_t cap = std::min<std::size_t>(used + kScanSlack, 0xFFFFu);
+    void* mem = heap_caps_malloc(cap * (sizeof(ScanBlock) + sizeof(std::uint16_t)), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!mem) return;
+    auto* blocks = static_cast<ScanBlock*>(mem);
+    auto* work = reinterpret_cast<std::uint16_t*>(blocks + cap);
+
+    HeapFill fill{blocks, cap, 0, reinterpret_cast<std::uintptr_t>(mem) + sizeof(PoisonHead)};
+    heap_caps_walk(MALLOC_CAP_INTERNAL, walk_fill, &fill);
+    std::sort(blocks, blocks + fill.n, [](const ScanBlock& a, const ScanBlock& b) { return a.addr < b.addr; });
+
+    // Roots: .data and .bss, and the task handles (a TCB is only linked into kernel lists by pointers into it, and it
+    // owns the task's stack, where the only pointer to a block may be a local variable).
+    const UBaseType_t ntasks = uxTaskGetSystemState(tasks, static_cast<UBaseType_t>(kMaxRawTasks), nullptr);
+    for (UBaseType_t i = 0; i < ntasks && i < kMaxRawTasks; ++i) handles[i] = reinterpret_cast<std::uintptr_t>(tasks[i].xHandle);
+    const ScanRange roots[] = {
+        {reinterpret_cast<std::uintptr_t>(&_data_start), reinterpret_cast<std::uintptr_t>(&_data_end)},
+        {reinterpret_cast<std::uintptr_t>(&_bss_start), reinterpret_cast<std::uintptr_t>(&_bss_end)},
+        {reinterpret_cast<std::uintptr_t>(handles), reinterpret_cast<std::uintptr_t>(handles + ntasks)},
+    };
+    leak_scan(blocks, fill.n, roots, 3, work);
+
+    std::uint32_t reachable_bytes = 0, lost = 0;
+    for (std::size_t i = 0; i < fill.n; ++i) {
+        if (blocks[i].state == kLeakReachable) reachable_bytes += static_cast<std::uint32_t>(blocks[i].size);
+        else if (lost < kScanMaxLost) ++lost;
+    }
+    // ponytail: only the first 1024 lost blocks are sent; a scan with more is already hopeless to read.
+    std::size_t next = 0, sent = 0;
+    do {
+        std::size_t n = 0;
+        for (; next < fill.n && n < kScanPartEntries && sent + n < lost; ++next) {
+            if (blocks[next].state == kLeakReachable) continue;
+            part[n++] = {static_cast<std::uint32_t>(blocks[next].addr), static_cast<std::uint32_t>(blocks[next].size),
+                         static_cast<std::uint32_t>(blocks[next].min_ref), blocks[next].state};
+        }
+        sent += n;
+        const LeakPart header{seq, t_ms, sent >= lost, static_cast<std::uint32_t>(fill.n), reachable_bytes, lost};
+        const std::size_t bytes = encode_leaks(tx, sizeof(tx), header, part, n);
+        if (bytes > 0) uart_write_bytes(kUart, tx, bytes);
+    } while (sent < lost);
+
+    heap_caps_free(mem);
+}
 #endif
 
 // Runs in the timer interrupt of the core it samples. Everything it touches is IRAM or DRAM.
@@ -317,7 +415,7 @@ void send_hello(std::uint16_t seq, bool sampling, std::uint32_t analyses) {
 
 // Called from flusher_task only (never from the timer ISR).
 void send_heap_stats(std::uint16_t seq, std::uint32_t t_ms) {
-    HeapRegion regions[3]{};
+    malgrind::HeapRegion regions[3]{};
     std::size_t count = 0;
 
     auto add_region = [&](std::uint8_t id, std::uint32_t caps, bool required) {
@@ -511,6 +609,8 @@ void flusher_task(void*) {
 #if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
     std::uint16_t alloc_seq = 0;
     std::uint16_t error_seq = 0;
+    std::uint16_t scan_seq = 0;
+    bool scan_now = false;
     bool heap_corrupt_reported = false;
 #endif
     std::uint32_t flush_cycles = 0;
@@ -526,6 +626,7 @@ void flusher_task(void*) {
     TickType_t sampling_start = last_flush;
 #endif
     TickType_t last_stats = last_flush;
+    TickType_t last_scan = last_flush;
 
     send_hello(hello_seq++, sampling, analyses);
 
@@ -572,6 +673,7 @@ void flusher_task(void*) {
                         last_flush = started;
                         sampling_start = started;
                         last_stats = started;
+                        last_scan = started;
                         send_hello(hello_seq++, sampling, analyses);
                         break;
                     }
@@ -597,6 +699,12 @@ void flusher_task(void*) {
                         reset_task_history = true;
                         last_hello = xTaskGetTickCount();
                         send_hello(hello_seq++, sampling, analyses);
+                        break;
+                    }
+                    case kCmdScan: {
+#if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
+                        scan_now = true;
+#endif
                         break;
                     }
                     case kCmdHello: {
@@ -636,6 +744,17 @@ void flusher_task(void*) {
 #endif
                 last_stats = now;
             }
+#if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
+            if ((analyses & kCapAllocs) && (scan_now || elapsed_ms(now, last_scan) >= kScanMs)) {
+                if (scan_now) { // asked for: twice, so a leak is confirmed at once instead of at the next periodic scan
+                    run_leak_scan(scan_seq++, elapsed_ms(now, sampling_start));
+                    vTaskDelay(pdMS_TO_TICKS(kScanGapMs));
+                }
+                run_leak_scan(scan_seq++, elapsed_ms(xTaskGetTickCount(), sampling_start));
+                last_scan = xTaskGetTickCount();
+            }
+            scan_now = false;
+#endif
         } else {
             if (elapsed_ms(now, last_hello) >= kHelloMs) {
                 send_hello(hello_seq++, sampling, analyses);

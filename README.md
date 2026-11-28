@@ -121,9 +121,14 @@ The sidebar switches between views (depending on agent capabilities) alongside *
 - **Tasks** *(when the agent reports `kCapTasks`)*: sortable FreeRTOS task table showing **CPU %**, **Priority**, **Core**,
   **State**, and **Min stack free**, highlighting rows with `< 512 B` remaining stack watermark (`[!]`).
 - **Memcheck** *(when built with `Check memory errors` / `kCapAllocs | kCapErrors`)*:
-  - **Leaks** grouped by symbolized allocation stack and classified as **`Definitely`** (older than the configurable
-    `Leak age (s)` threshold, default 30 s, and outside the top-N steady-state alloc/free churn sites) or **`Possibly`**,
-    expandable to the full call stack, plus live heap totals (`live_allocs`, `live_bytes`).
+  - **Leaks** found like valgrind does: every 5 s the agent scans its own RAM (`.data`, `.bss` and the task stacks are the
+    roots; the internal heap is the set of blocks) and sends the blocks no pointer reaches. They are grouped by symbolized
+    allocation stack and classed **`Definitely lost`** (nothing points at it), **`Indirectly lost`** (only lost blocks point at
+    it) or **`Possibly lost`** (only a pointer into the middle of the block was found). A leak is listed once two scans in a
+    row agree, so a pointer that is only in a register for an instant is no leak. Blocks that are still reachable are not leaks:
+    they are summed in the scan line. Allocations from before profiling started have no stack and are only counted.
+    Allocator frames (`malloc`, `heap_caps_*`) are cut from the stacks, so the location is your code. Limits: dead stack
+    slots can keep a block reachable (a missed leak, never a false one); only the internal heap is scanned, not PSRAM.
   - **Errors** list showing allocation failures (`alloc_failed` with requested size and stack), periodic heap corruption
     (`heap_corrupt` from `heap_caps_check_integrity_all(false)`), and `stack_overflow` wire events if emitted by a target port.
   - **Dropped events banner:** if target ring buffers overflow during a burst, `kErrEventsDropped` reports the dropped event

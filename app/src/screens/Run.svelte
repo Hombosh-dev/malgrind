@@ -3,7 +3,7 @@
   import { save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { bytesToBase64, defaultExportFilename, serializeFlameSvg, svgToPngBase64 } from '../lib/export';
   import { formatDuration, formatRunStats, isProbeDeviceId } from '../lib/format';
-  import { clampLeakAgeS, memcheckProblemCount } from '../lib/memcheck';
+  import { memcheckProblemCount } from '../lib/memcheck';
   import { formatClockMs, hasCap } from '../lib/series';
   import type { Node as FlameNode } from '../lib/blend';
   import type { Sidecar } from '../lib/sidecar';
@@ -42,7 +42,6 @@
   let windowS = $state(untrack(() => startsLive) ? 10 : 0); // a stored run opens as the whole run
   let at = $state<number | null>(null); // null: the end of the run (following it, while live)
   let focus = $state('');
-  let leakAgeS = $state(30);
   let tree = $state<FlameNode | null>(null);
   let functions = $state<FunctionsData | null>(null);
   let memory = $state<MemoryData | null>(null);
@@ -236,10 +235,7 @@
         );
       }
       if (memcheckAvailable) {
-        const mcArgs: Record<string, unknown> = {
-          ...(at !== null ? { at_ms: at } : {}),
-          leak_age_s: clampLeakAgeS(leakAgeS),
-        };
+        const mcArgs: Record<string, unknown> = at !== null ? { at_ms: at } : {};
         pending.push(
           sidecar.call<MemcheckData>('memcheck', mcArgs).then((data) => {
             if (!destroyed) memcheck = data;
@@ -264,7 +260,7 @@
 
   // refresh at once when anything the picture depends on changes ...
   $effect(() => {
-    void [view, core, windowS, at, focus, leakAgeS];
+    void [view, core, windowS, at, focus];
     poll(true);
   });
   // ... and twice a second while recording
@@ -428,7 +424,18 @@
       {:else if view === 'tasks'}
         <Tasks data={tasks} />
       {:else}
-        <Memcheck data={memcheck} {leakAgeS} onLeakAgeChange={(age) => (leakAgeS = clampLeakAgeS(age))} />
+        <Memcheck
+          data={memcheck}
+          onScan={live
+            ? async () => {
+                try {
+                  await sidecar.call('agent_scan');
+                } catch (e) {
+                  error = String(e instanceof Error ? e.message : e);
+                }
+              }
+            : undefined}
+        />
       {/if}
     </main>
   </div>

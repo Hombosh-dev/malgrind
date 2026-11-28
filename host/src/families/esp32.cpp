@@ -223,18 +223,27 @@ void scan_rom_dir(const fs::path& dir, int depth, std::string_view chip, std::op
     }
 }
 
-// An esptool command, its output forwarded line by line and also returned as one text. Throws if it fails.
+// Fastest first. A poor cable or USB-serial chip connects at 115200 but garbles the faster rates ("Invalid SLIP escape").
+constexpr std::array kEsptoolBauds{kEsp32AgentBaud, 460800u, 230400u, 115200u};
+
+// An esptool command, its output forwarded line by line and also returned as one text. Throws if it fails. If esptool
+// connected but failed after it switched to the fast rate, the command is run again, slower: they are all safe to repeat.
 std::string run_esptool(const fs::path& pio, const fs::path& home, const std::string& port, std::vector<std::string> args,
                         const LineFn& on_line) {
-    const auto inv = esptool(pio, home, port, std::move(args));
-    if (!inv) throw std::runtime_error("esptool was not found: PlatformIO has not downloaded it yet (build any ESP32 project once)");
-    std::string all;
-    const int code = os::run_lines(inv->argv, inv->env, [&](std::string_view line) {
-        all.append(line).append("\n");
-        if (on_line) on_line(line);
-    });
-    if (code != 0) throw std::runtime_error(std::format("esptool failed (exit code {}): is the board connected and not in use?\n{}", code, all));
-    return all;
+    for (std::size_t i = 0;; ++i) {
+        const auto inv = esptool(pio, home, port, kEsptoolBauds[i], args);
+        if (!inv) throw std::runtime_error("esptool was not found: PlatformIO has not downloaded it yet (build any ESP32 project once)");
+        std::string all;
+        const int code = os::run_lines(inv->argv, inv->env, [&](std::string_view line) {
+            all.append(line).append("\n");
+            if (on_line) on_line(line);
+        });
+        if (code == 0) return all;
+        if (all.find("Changing baud rate") == std::string::npos || i + 1 == kEsptoolBauds.size())
+            throw std::runtime_error(std::format("esptool failed (exit code {}): is the board connected and not in use?\n{}", code, all));
+        if (on_line)
+            on_line(std::format("the link broke at {} baud (a poor cable or USB-serial chip?): trying {}", kEsptoolBauds[i], kEsptoolBauds[i + 1]));
+    }
 }
 
 class Esp32Family final : public Family {
@@ -508,7 +517,7 @@ fs::path agent_elf(const ProjectInfo& project, const std::string& env) {
     return (project.dir / ".pio" / "malgrind" / "build" / env / "firmware.elf").lexically_normal();
 }
 
-std::optional<Invocation> esptool(const fs::path& pio, const fs::path& home, const std::string& port, std::vector<std::string> args) {
+std::optional<Invocation> esptool(const fs::path& pio, const fs::path& home, const std::string& port, unsigned baud, std::vector<std::string> args) {
     fs::path script_path;
     for (const auto& core : os::platformio_core_dirs(home)) {
         const fs::path candidate = core / "packages" / "tool-esptoolpy" / "esptool.py";
@@ -526,7 +535,7 @@ std::optional<Invocation> esptool(const fs::path& pio, const fs::path& home, con
     if (!python_cmd) return std::nullopt;
     Invocation inv;
     inv.argv = std::move(*python_cmd);
-    for (auto& a : std::vector<std::string>{os::to_utf8(script_path), "--port", port, "--baud", std::to_string(kEsp32AgentBaud)})
+    for (auto& a : std::vector<std::string>{os::to_utf8(script_path), "--port", port, "--baud", std::to_string(baud)})
         inv.argv.push_back(std::move(a));
     for (auto& a : args) inv.argv.push_back(std::move(a));
     return inv;

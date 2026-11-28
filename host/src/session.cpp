@@ -176,6 +176,12 @@ void Session::on_bytes(std::span<const std::uint8_t> bytes, Aggregator::Ms t) {
                     ensure_memcheck();
                     memcheck_->add_allocs(m);
                     if (auto* agg = ready_.load()) agg->set_agent_status(updated_caps, agent_state_.load());
+                } else if constexpr (std::is_same_v<T, LeakScanPart>) {
+                    observed_caps_.fetch_or(kCapAllocs);
+                    const std::uint32_t updated_caps = caps_.fetch_or(kCapAllocs) | kCapAllocs;
+                    ensure_memcheck();
+                    memcheck_->add_scan(m);
+                    if (auto* agg = ready_.load()) agg->set_agent_status(updated_caps, agent_state_.load());
                 } else if constexpr (std::is_same_v<T, AgentError>) {
                     observed_caps_.fetch_or(kCapErrors);
                     const std::uint32_t updated_caps = caps_.fetch_or(kCapErrors) | kCapErrors;
@@ -269,6 +275,10 @@ bool Session::agent_start(std::uint16_t rate_hz, std::uint32_t analyses) {
     return true;
 }
 
+bool Session::agent_scan() {
+    return send_command(Command{kCmdScan, 0, 0});
+}
+
 bool Session::agent_stop() {
     return send_command(Command{kCmdStop, 0, 0});
 }
@@ -281,9 +291,9 @@ std::string Session::tasks_json(Aggregator::Ms window, std::optional<Aggregator:
     return task_table_.json(window, at);
 }
 
-std::string Session::memcheck_json(std::optional<Aggregator::Ms> at, unsigned leak_age_s) const {
+std::string Session::memcheck_json(std::optional<Aggregator::Ms> at) const {
     const auto* mc = memcheck_ready_.load(std::memory_order_acquire);
-    return mc ? mc->json(at, leak_age_s) : R"({"leaks":[],"errors":[],"dropped":0,"live_bytes":0,"live_allocs":0})";
+    return mc ? mc->json(at) : R"({"leaks":[],"scan":null,"errors":[],"dropped":0,"live_bytes":0,"live_allocs":0})";
 }
 
 std::optional<std::string> Session::snapshot(std::optional<unsigned> core, Aggregator::Ms window,

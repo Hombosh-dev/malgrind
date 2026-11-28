@@ -64,11 +64,12 @@
 <style>
   .strip { margin-bottom: 14px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
   .layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 18px; align-items: start; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+  th:not(.name), td:not(.name) { width: 140px; }
   th { text-align: right; font-weight: 600; color: var(--muted); padding: 4px 8px; border-bottom: 1px solid var(--line); }
   th.name, td.name { text-align: left; }
   td { padding: 4px 8px; text-align: right; position: relative; border-bottom: 1px solid var(--line); }
-  td.name { font-family: var(--mono); font-size: 12px; max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.name { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   tr { cursor: pointer; }
   tr:hover, tr.on { background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .bar { position: absolute; left: 0; top: 4px; bottom: 4px; background: color-mix(in srgb, var(--accent) 35%, transparent); border-radius: 2px; }

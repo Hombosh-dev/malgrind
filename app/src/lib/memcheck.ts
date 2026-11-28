@@ -10,6 +10,13 @@ const ERROR_LABELS: Record<string, string> = {
   alloc_failed: 'Allocation failed',
 };
 
+/** valgrind's wording for each leak class, with what it means for the code. */
+export const LEAK_KINDS: Record<LeakGroup['kind'], { label: string; hint: string }> = {
+  definitely: { label: 'Definitely lost', hint: 'Nothing points at this memory any more: it can never be freed.' },
+  indirectly: { label: 'Indirectly lost', hint: 'Only blocks that are themselves lost point at it: freeing the block that leaks it frees this too.' },
+  possibly: { label: 'Possibly lost', hint: 'Only a pointer into the middle of the block was found: it may be in use, or leaked.' },
+};
+
 /** Count active memory problems: all recorded errors plus definite leak groups. */
 export function memcheckProblemCount(data: MemcheckData | null): number {
   if (!data) return 0;
@@ -28,12 +35,6 @@ export function errorLabel(code: number, kind: string): string {
 /** Innermost stack frame (allocation site) for a leak group, or `''` when absent. */
 export function leakFrame(stack: readonly string[]): string {
   return stack.length > 0 ? stack[stack.length - 1] : '';
-}
-
-/** Clamp a leak age threshold in seconds to a finite non-negative integer. */
-export function clampLeakAgeS(age: number): number {
-  if (!Number.isFinite(age)) return 30;
-  return Math.max(0, Math.round(age));
 }
 
 /** Format an age or timestamp offset in milliseconds (`450 ms`, `31.0 s`, `1 min 05 s`, `1 h 05 min`). */
@@ -65,8 +66,10 @@ function compareStacks(a: readonly string[], b: readonly string[]): number {
   return a.length - b.length;
 }
 
+const KIND_RANK: Record<LeakGroup['kind'], number> = { definitely: 0, indirectly: 1, possibly: 2 };
+
 function kindRank(kind: LeakGroup['kind']): number {
-  return kind === 'definitely' ? 0 : 1;
+  return KIND_RANK[kind];
 }
 
 function tieBreakLeak(a: LeakGroup, b: LeakGroup): number {

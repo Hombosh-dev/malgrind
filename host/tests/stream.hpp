@@ -3,6 +3,7 @@
 // Test data shared by the host tests: a byte stream made by the real encoder in core/.
 
 #include "malgrind/command.hpp"
+#include "malgrind/leakscan.hpp"
 #include "malgrind/profiler.hpp"
 
 #include <array>
@@ -66,6 +67,18 @@ inline std::vector<std::uint8_t> make_error_frame(const malgrind::ErrorEvent& er
     const std::size_t n = malgrind::encode_error(buf.data(), buf.size(), err);
     assert(n > 0);
     return {buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n)};
+}
+
+// One complete leak scan in one frame.
+inline std::vector<std::uint8_t> make_leaks_frame(std::uint16_t seq, std::uint32_t t_ms,
+                                                  std::span<const malgrind::LeakEntry> lost) {
+    std::vector<std::uint8_t> buf(64 + lost.size() * 13);
+    const malgrind::LeakPart part{.seq = seq, .t_ms = t_ms, .last = true, .blocks = 50, .reachable_bytes = 12000,
+                                  .lost_total = static_cast<std::uint32_t>(lost.size())};
+    const std::size_t n = malgrind::encode_leaks(buf.data(), buf.size(), part, lost.data(), lost.size());
+    assert(n > 0);
+    buf.resize(n);
+    return buf;
 }
 
 inline std::vector<malgrind::Command> decode_commands(std::span<const std::uint8_t> bytes) {

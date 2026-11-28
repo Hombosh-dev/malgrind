@@ -1,6 +1,7 @@
 // Self-check for the core: stack merging, table overflow, frame encoding, CRC, command parsing, event queue.
 #include "malgrind/command.hpp"
 #include "malgrind/events.hpp"
+#include "malgrind/leakscan.hpp"
 #include "malgrind/profiler.hpp"
 
 #include <array>
@@ -231,6 +232,62 @@ int main() {
         std::array<std::uint8_t, 128> buf{};
         err.depth = kMaxDepth + 1;
         assert(encode_error(buf.data(), buf.size(), err) == 0);
+    }
+
+    // LEAKS
+    {
+        const LeakEntry entries[2] = {{.addr = 0x3f801000, .size = 96, .min_ref = 0, .cls = kLeakDefinite},
+                                      {.addr = 0x3f802000, .size = 48, .min_ref = 0x3f802008, .cls = kLeakPossible}};
+        const LeakPart part{.seq = 7, .t_ms = 5000, .last = true, .blocks = 300, .reachable_bytes = 40000, .lost_total = 2};
+        const std::size_t expected = 12 + 21 + 2 * 13;
+        const auto out = verify_bounds(expected, [&](std::uint8_t* dst, std::size_t cap) {
+            return encode_leaks(dst, cap, part, entries, 2);
+        });
+        check_frame_envelope(out, kKindLeaks);
+        const std::uint8_t* pl = &out[8];
+        assert(rd(pl + 0, 2) == 7 && rd(pl + 2, 4) == 5000 && pl[6] == 1 && rd(pl + 7, 4) == 300);
+        assert(rd(pl + 11, 4) == 40000 && rd(pl + 15, 4) == 2 && rd(pl + 19, 2) == 2);
+        assert(rd(pl + 21, 4) == 0x3f801000 && rd(pl + 25, 4) == 96 && pl[29] == kLeakDefinite && rd(pl + 30, 4) == 0);
+        assert(rd(pl + 34, 4) == 0x3f802000 && rd(pl + 38, 4) == 48 && pl[42] == kLeakPossible && rd(pl + 43, 4) == 0x3f802008);
+
+        std::array<std::uint8_t, 128> buf{};
+        assert(encode_leaks(buf.data(), buf.size(), part, nullptr, 1) == 0);
+        assert(encode_leaks(buf.data(), buf.size(), part, nullptr, 0) == 12 + 21);
+    }
+
+    // LEAK SCAN on real memory: eight 8-word blocks are slices of one arena, `roots` are the globals.
+    {
+        constexpr std::size_t kWords = 8, kBlocks = 8;
+        static std::uintptr_t arena[kBlocks * kWords];
+        static std::uintptr_t roots[2];
+        std::memset(arena, 0, sizeof arena);
+        auto at = [&](std::size_t blk, std::size_t word = 0) { return reinterpret_cast<std::uintptr_t>(&arena[blk * kWords + word]); };
+        roots[0] = at(0);     // 0: reachable
+        arena[0 * kWords] = at(1);     // 1: reachable through 0
+        arena[1 * kWords + 1] = at(7, 2); // 7: only an interior pointer, held by a reachable block
+        roots[1] = at(2, 1);  // 2: only an interior pointer, held by a root
+        arena[3 * kWords] = at(4);     // 3: lost; 4 and 5 hang off it
+        arena[4 * kWords] = at(5);
+        arena[6 * kWords] = at(6);     // 6: lost, points at itself
+
+        ScanBlock blocks[kBlocks];
+        std::uint16_t work[kBlocks];
+        for (std::size_t i = 0; i < kBlocks; ++i) blocks[i] = {.addr = at(i), .size = kWords * sizeof(std::uintptr_t)};
+        const ScanRange range{reinterpret_cast<std::uintptr_t>(roots), reinterpret_cast<std::uintptr_t>(roots + 2)};
+        leak_scan(blocks, kBlocks, &range, 1, work);
+
+        const std::uint8_t want[kBlocks] = {kLeakReachable, kLeakReachable, kLeakPossible, kLeakDefinite,
+                                            kLeakIndirect, kLeakIndirect, kLeakDefinite, kLeakPossible};
+        for (std::size_t i = 0; i < kBlocks; ++i) assert(blocks[i].state == want[i]);
+        assert(blocks[2].min_ref == at(2, 1) && blocks[7].min_ref == at(7, 2) && blocks[3].min_ref == 0);
+
+        // Nothing is a root: everything is lost, and only what nothing else points at is definite.
+        leak_scan(blocks, kBlocks, nullptr, 0, work);
+        assert(blocks[0].state == kLeakDefinite && blocks[1].state == kLeakIndirect && blocks[3].state == kLeakDefinite &&
+               blocks[4].state == kLeakIndirect && blocks[5].state == kLeakIndirect && blocks[6].state == kLeakDefinite);
+        // The scan can be run again on the same array (it resets its own state).
+        leak_scan(blocks, kBlocks, &range, 1, work);
+        assert(blocks[0].state == kLeakReachable && blocks[2].state == kLeakPossible);
     }
 
     // CommandParser: framing, chunking, resync on false/overlapping MLC1, bad header/CRC, back-to-back
