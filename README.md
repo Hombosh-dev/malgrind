@@ -119,7 +119,7 @@ The sidebar switches between views (depending on agent capabilities) alongside *
 - **Memory** *(when the agent reports `kCapHeap`)*: one time-series chart per heap region (**Internal RAM**, **External PSRAM**,
   **IRAM (exec)**) plotting **Free**, **Min free**, and **Largest block** alongside **Total**.
 - **Tasks** *(when the agent reports `kCapTasks`)*: sortable FreeRTOS task table showing **CPU %**, **Priority**, **Core**,
-  **State**, and **Min stack free**, highlighting rows with `< 512 B` remaining stack watermark (`[!]`).
+  **State**, and **Min stack free**, highlighting rows with `< 256 B` remaining stack watermark (`[!]`).
 - **Memcheck** *(when built with `Check memory errors` / `kCapAllocs | kCapErrors`)*:
   - **Leaks** found like valgrind does: every 5 s the agent scans its own RAM (`.data`, `.bss` and the task stacks are the
     roots; the internal heap is the set of blocks) and sends the blocks no pointer reaches. They are grouped by symbolized
