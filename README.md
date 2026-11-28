@@ -119,7 +119,7 @@ The sidebar switches between views (depending on agent capabilities) alongside *
 - **Memory** *(when the agent reports `kCapHeap`)*: one time-series chart per heap region (**Internal RAM**, **External PSRAM**,
   **IRAM (exec)**) plotting **Free**, **Min free**, and **Largest block** alongside **Total**.
 - **Tasks** *(when the agent reports `kCapTasks`)*: sortable FreeRTOS task table showing **CPU %**, **Priority**, **Core**,
-  **State**, and **Min stack free**, highlighting rows with `< 512 B` remaining stack watermark (`[!]`).
+  **State**, and **Min stack free**, highlighting rows with `< 256 B` remaining stack watermark (`[!]`).
 - **Memcheck** *(when built with `Check memory errors` / `kCapAllocs | kCapErrors`)*:
   - **Leaks** found like valgrind does: every 5 s the agent scans its own RAM (`.data`, `.bss` and the task stacks are the
     roots; the internal heap is the set of blocks) and sends the blocks no pointer reaches. They are grouped by symbolized
@@ -129,6 +129,8 @@ The sidebar switches between views (depending on agent capabilities) alongside *
     they are summed in the scan line. Allocations from before profiling started have no stack and are only counted.
     Allocator frames (`malloc`, `heap_caps_*`) are cut from the stacks, so the location is your code. Limits: dead stack
     slots can keep a block reachable (a missed leak, never a false one); only the internal heap is scanned, not PSRAM.
+    `firmware/esp32_leaks/` leaks on purpose (and keeps some memory that must not show up): its header lists the expected rows.
+    **Scan now** asks the agent for a scan at once.
   - **Errors** list showing allocation failures (`alloc_failed` with requested size and stack), periodic heap corruption
     (`heap_corrupt` from `heap_caps_check_integrity_all(false)`), and `stack_overflow` wire events if emitted by a target port.
   - **Dropped events banner:** if target ring buffers overflow during a burst, `kErrEventsDropped` reports the dropped event
@@ -214,7 +216,7 @@ file (the C++ engine reads `VERSION` when it is built), and CI checks that they 
 ```bash
 node scripts/version.mjs set 0.2.0          # or 0.2.0-rc.1 for a pre-release
 git commit -am "release 0.2.0"
-git tag v0.2.0 && git push --follow-tags
+git tag -a v0.2.0 -m "0.2.0" && git push --follow-tags   # annotated: --follow-tags skips plain tags
 ```
 
 Pushing the tag starts `.github/workflows/release.yml`: it verifies that the tag matches `v` + `VERSION`, builds the Linux

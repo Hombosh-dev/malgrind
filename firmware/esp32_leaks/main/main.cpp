@@ -34,7 +34,7 @@ char* g_interior; // points 16 bytes into leak_interior's block
 // A dead stack slot still holding a thrown-away pointer would keep its block "reachable" (the scan reads the whole
 // stack). Overwriting the stack below the caller after each leak keeps this test honest.
 [[gnu::noinline]] void scrub_stack() {
-    volatile char junk[512];
+    volatile char junk[1024];
     for (auto& c : junk) c = 0;
 }
 
@@ -100,6 +100,6 @@ void churn_task(void*) {
 extern "C" void app_main() {
     keep_global();
     xTaskCreate(stack_holder_task, "stack_holder", 3072, nullptr, 3, nullptr);
-    xTaskCreate(leaker_task, "leaker", 3072, nullptr, 3, nullptr);
+    xTaskCreate(leaker_task, "leaker", 4096, nullptr, 3, nullptr);
     xTaskCreate(churn_task, "churn", 3072, nullptr, 3, nullptr);
 }

@@ -280,6 +280,9 @@ int main() {
                                             kLeakIndirect, kLeakIndirect, kLeakDefinite, kLeakPossible};
         for (std::size_t i = 0; i < kBlocks; ++i) assert(blocks[i].state == want[i]);
         assert(blocks[2].min_ref == at(2, 1) && blocks[7].min_ref == at(7, 2) && blocks[3].min_ref == 0);
+        // who reached a block: the root word, the word inside block 0, the interior holder; a lost block has no one
+        assert(blocks[0].ref_from == reinterpret_cast<std::uintptr_t>(&roots[0]) && blocks[1].ref_from == at(0));
+        assert(blocks[7].ref_from == at(1, 1) && blocks[3].ref_from == 0);
 
         // Nothing is a root: everything is lost, and only what nothing else points at is definite.
         leak_scan(blocks, kBlocks, nullptr, 0, work);
@@ -288,6 +291,25 @@ int main() {
         // The scan can be run again on the same array (it resets its own state).
         leak_scan(blocks, kBlocks, &range, 1, work);
         assert(blocks[0].state == kLeakReachable && blocks[2].state == kLeakPossible);
+    }
+
+    // scan_from: a block's dead part (a stack below its pointer) is not read
+    {
+        static std::uintptr_t arena[16];
+        static std::uintptr_t roots[1];
+        std::memset(arena, 0, sizeof arena);
+        roots[0] = reinterpret_cast<std::uintptr_t>(&arena[0]);                // block 0 is reachable
+        arena[1] = reinterpret_cast<std::uintptr_t>(&arena[8]);                // its first half points at block 1
+        arena[5] = reinterpret_cast<std::uintptr_t>(&arena[12]);               // its second half points at block 2
+        ScanBlock blocks[3];
+        blocks[0] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[0]), .size = 8 * sizeof(std::uintptr_t),
+                     .scan_from = reinterpret_cast<std::uintptr_t>(&arena[4])}; // only the second half is live
+        blocks[1] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[8]), .size = 4 * sizeof(std::uintptr_t)};
+        blocks[2] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[12]), .size = 4 * sizeof(std::uintptr_t)};
+        std::uint16_t work[3];
+        const ScanRange range{reinterpret_cast<std::uintptr_t>(roots), reinterpret_cast<std::uintptr_t>(roots + 1)};
+        leak_scan(blocks, 3, &range, 1, work);
+        assert(blocks[0].state == kLeakReachable && blocks[2].state == kLeakReachable && blocks[1].state == kLeakDefinite);
     }
 
     // CommandParser: framing, chunking, resync on false/overlapping MLC1, bad header/CRC, back-to-back

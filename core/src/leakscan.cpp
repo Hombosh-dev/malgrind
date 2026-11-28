@@ -23,7 +23,7 @@ template <class Fn>
 void each_word(std::uintptr_t begin, std::uintptr_t end, Fn&& fn) noexcept {
     constexpr std::uintptr_t kWord = sizeof(std::uintptr_t);
     begin = (begin + kWord - 1) & ~(kWord - 1);
-    for (; begin + kWord <= end; begin += kWord) fn(*reinterpret_cast<const std::uintptr_t*>(begin));
+    for (; begin + kWord <= end; begin += kWord) fn(begin, *reinterpret_cast<const std::uintptr_t*>(begin));
 }
 
 } // namespace
@@ -32,13 +32,15 @@ void leak_scan(ScanBlock* b, std::size_t n, const ScanRange* roots, std::size_t 
     for (std::size_t i = 0; i < n; ++i) {
         b[i].state = 0;
         b[i].min_ref = 0;
+        b[i].ref_from = 0;
     }
 
     std::size_t top = 0;
-    auto reach = [&](std::uintptr_t w) noexcept {
+    auto reach = [&](std::uintptr_t at, std::uintptr_t w) noexcept {
         const std::size_t i = find(b, n, w);
         if (i == n) return;
         ScanBlock& t = b[i];
+        if (t.ref_from == 0) t.ref_from = at;
         if (w == t.addr) {
             t.state |= kStart;
         } else {
@@ -53,13 +55,13 @@ void leak_scan(ScanBlock* b, std::size_t n, const ScanRange* roots, std::size_t 
     for (std::size_t r = 0; r < nroots; ++r) each_word(roots[r].begin, roots[r].end, reach);
     while (top > 0) {
         const ScanBlock& t = b[work[--top]];
-        each_word(t.addr, t.addr + t.size, reach);
+        each_word(t.scan_from > t.addr ? t.scan_from : t.addr, t.addr + t.size, reach);
     }
 
     // Lost blocks that another lost block points at are indirect.
     for (std::size_t j = 0; j < n; ++j) {
         if (b[j].state & kReached) continue;
-        each_word(b[j].addr, b[j].addr + b[j].size, [&](std::uintptr_t w) noexcept {
+        each_word(b[j].scan_from > b[j].addr ? b[j].scan_from : b[j].addr, b[j].addr + b[j].size, [&](std::uintptr_t, std::uintptr_t w) noexcept {
             const std::size_t i = find(b, n, w);
             if (i != n && i != j && !(b[i].state & kReached)) b[i].state |= kPointedByLost;
         });
