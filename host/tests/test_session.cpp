@@ -291,7 +291,7 @@ void v2_hello_autostart_heap_tasks_and_replay() {
     t1[1].core = 0xff;
     t1[1].state = 2;
     t1[1].runtime = 250;
-    t1[1].stack_hwm = 320;
+    t1[1].stack_hwm = 200;
     src->push(make_tasks_frame(5, 2000, 1000, t1));
 
     src->push(make_stream(1)); // 4 samples

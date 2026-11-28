@@ -1124,7 +1124,7 @@ void v2_probe_memory_tasks_and_commands() {
     ts1[1].core = 0xff;
     ts1[1].state = 0;
     ts1[1].runtime = 800;
-    ts1[1].stack_hwm = 400;
+    ts1[1].stack_hwm = 200;
     h.source()->push(make_tasks_frame(5, 1000, 1000, ts1));
 
     malgrind::TaskSample ts2[2]{};
@@ -1132,7 +1132,7 @@ void v2_probe_memory_tasks_and_commands() {
     ts2[0].runtime = 300;
     ts2[1] = ts1[1];
     ts2[1].runtime = 700;
-    ts2[1].stack_hwm = 600; // recovered, but min across [1000..3000] is 400 -> warn true
+    ts2[1].stack_hwm = 600; // recovered, but min across [1000..3000] is 200 -> warn true
     h.source()->push(make_tasks_frame(6, 3000, 1000, ts2));
 
     h.source()->push(make_stream(1)); // 4 samples
@@ -1152,7 +1152,7 @@ void v2_probe_memory_tasks_and_commands() {
 
     const auto tasks_all = h.call({{"cmd", "tasks"}, {"window_s", 0}})["result"];
     assert(tasks_all["tasks"][0]["name"] == "sensor" && std::abs(tasks_all["tasks"][0]["cpu_pct"].get<double>() - 75.0) < 1e-6);
-    assert(tasks_all["tasks"][0]["core"].is_null() && tasks_all["tasks"][0]["stack_hwm"] == 400 && tasks_all["tasks"][0]["warn"] == true);
+    assert(tasks_all["tasks"][0]["core"].is_null() && tasks_all["tasks"][0]["stack_hwm"] == 200 && tasks_all["tasks"][0]["warn"] == true);
     assert(tasks_all["tasks"][1]["name"] == "idle" && std::abs(tasks_all["tasks"][1]["cpu_pct"].get<double>() - 25.0) < 1e-6);
     assert(tasks_all["tasks"][1]["core"] == 0 && tasks_all["tasks"][1]["warn"] == false);
 
