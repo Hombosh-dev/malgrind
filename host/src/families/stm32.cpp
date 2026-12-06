@@ -349,6 +349,87 @@ std::string target_cfg_for_board(const BoardIdentity& board) {
     return "target/stm32f4x.cfg";
 }
 
+std::vector<std::string> stm32_target_candidates() {
+    if (const std::string override_cfg = target_override_from_env(); !override_cfg.empty()) {
+        return {override_cfg};
+    }
+    return {
+        "target/stm32f4x.cfg", "target/stm32f1x.cfg", "target/stm32f0x.cfg",
+        "target/stm32l4x.cfg", "target/stm32h7x.cfg", "target/stm32g4x.cfg",
+        "target/stm32g0x.cfg", "target/stm32l0.cfg",  "target/stm32f3x.cfg",
+        "target/stm32f7x.cfg", "target/stm32l5x.cfg", "target/stm32u5x.cfg",
+        "target/stm32h5x.cfg",
+    };
+}
+
+std::string read_upload_protocol(const fs::path& project_dir, std::string_view env) {
+    const fs::path ini = project_dir / "platformio.ini";
+    std::ifstream in(ini);
+    if (!in) return {};
+    std::string section;
+    std::string shared_proto;
+    std::string env_proto;
+    const std::string target_section = "env:" + std::string(env);
+    for (std::string line; std::getline(in, line);) {
+        if (const auto c = line.find_first_of(";#"); c != std::string::npos) line.resize(c);
+        const std::string_view sv = trim_ascii(line);
+        if (sv.empty()) continue;
+        if (sv.front() == '[' && sv.back() == ']') {
+            section = std::string(trim_ascii(sv.substr(1, sv.size() - 2)));
+            continue;
+        }
+        if (section != "env" && section != target_section) continue;
+        const auto eq = sv.find('=');
+        if (eq == std::string_view::npos) continue;
+        const std::string key = lower_ascii(trim_ascii(sv.substr(0, eq)));
+        if (key == "upload_protocol") {
+            const std::string val = lower_ascii(trim_ascii(sv.substr(eq + 1)));
+            if (section == target_section) {
+                env_proto = val;
+            } else {
+                shared_proto = val;
+            }
+        }
+    }
+    return !env_proto.empty() ? env_proto : shared_proto;
+}
+
+bool is_non_serial_upload_protocol(std::string_view proto) {
+    return proto == "stlink" || proto == "mbed" || proto == "blackmagic" || proto == "jlink" ||
+           proto == "cmsis-dap";
+}
+
+struct ProbedStm32Ocd {
+    OpenOcd ocd;
+    std::string target_cfg;
+    std::string probe_reply;
+};
+
+ProbedStm32Ocd open_probed_stm32_ocd(const OpenOcdInstall& install, const LineFn& on_line, std::string_view context) {
+    const auto target_candidates = stm32_target_candidates();
+    std::string last_err;
+    for (const auto& target_cfg : target_candidates) {
+        try {
+            OpenOcd candidate = OpenOcd::start(install, select_stm32_probe_args(target_cfg), on_line);
+            const std::string init_reply = candidate.call("init", 5000);
+            if (is_openocd_error_reply(init_reply)) {
+                last_err = init_reply;
+                continue;
+            }
+            const std::string fp_reply = candidate.call("capture { flash probe 0 }", 5000);
+            if (is_openocd_error_reply(fp_reply)) {
+                last_err = fp_reply;
+                continue;
+            }
+            return {std::move(candidate), target_cfg, fp_reply};
+        } catch (const std::exception& e) {
+            last_err = e.what();
+            if (target_candidates.size() == 1) throw;
+        }
+    }
+    throw std::runtime_error(std::format("OpenOCD probe failed while {}: {}", context, trim_ascii(last_err)));
+}
+
 OpenOcdInstall require_openocd(const fs::path& home, std::string_view package) {
     if (auto install = find_openocd(home, package)) return *install;
     throw std::runtime_error(std::format(
@@ -377,7 +458,9 @@ public:
     [[nodiscard]] FamilyCaps caps() const override {
         return {.agent = true, .backup = true, .identify = true, .identify_resets_board = false, .memcheck = false};
     }
-    [[nodiscard]] bool handles_arch(Arch arch) const override { return arch == Arch::ArmV7M; }
+    [[nodiscard]] bool handles_arch(Arch arch) const override {
+        return arch == Arch::ArmV7M || arch == Arch::ArmV6M;
+    }
 
     [[nodiscard]] std::string project_problem(const ProjectInfo& project, const std::string& env) const override {
         if (const auto platform = project.platforms.find(env);
@@ -408,7 +491,8 @@ public:
         std::vector<std::string> upload_argv = build_argv;
         upload_argv.emplace_back("-t");
         upload_argv.emplace_back("upload");
-        if (!port.empty()) {
+        const std::string upload_proto = read_upload_protocol(proj_dir, env);
+        if (!port.empty() && !is_non_serial_upload_protocol(upload_proto)) {
             upload_argv.emplace_back("--upload-port");
             upload_argv.push_back(port);
         }
@@ -430,45 +514,13 @@ public:
 
     BoardIdentity identify(const ToolContext& tools, const std::string& /*port*/, const LineFn& on_line) const override {
         const auto install = require_openocd(tools.home, openocd_package());
-        const std::string override_cfg = target_override_from_env();
-
-        std::vector<std::string> target_candidates;
-        if (!override_cfg.empty()) {
-            target_candidates.push_back(override_cfg);
-        } else {
-            target_candidates = {
-                "target/stm32f4x.cfg", "target/stm32f1x.cfg", "target/stm32f0x.cfg",
-                "target/stm32l4x.cfg", "target/stm32h7x.cfg", "target/stm32g4x.cfg",
-                "target/stm32g0x.cfg", "target/stm32l0.cfg",  "target/stm32f3x.cfg",
-                "target/stm32f7x.cfg",
-            };
-        }
-
-        std::optional<OpenOcd> ocd;
-        std::string selected_cfg;
-        std::string last_init_err;
-        for (const auto& target_cfg : target_candidates) {
-            OpenOcd candidate = OpenOcd::start(install, select_stm32_probe_args(target_cfg), on_line);
-            try {
-                const std::string init_reply = candidate.call("init", 5000);
-                if (!is_openocd_error_reply(init_reply)) {
-                    ocd.emplace(std::move(candidate));
-                    selected_cfg = target_cfg;
-                    break;
-                }
-                last_init_err = init_reply;
-            } catch (const std::exception& e) {
-                last_init_err = e.what();
-                if (target_candidates.size() == 1) throw;
-            }
-        }
-        if (!ocd) {
-            throw std::runtime_error(std::format("OpenOCD init failed while identifying STM32 board: {}",
-                                                 trim_ascii(last_init_err)));
-        }
+        auto probed = open_probed_stm32_ocd(install, on_line, "identifying STM32 board");
+        OpenOcd& ocd = probed.ocd;
+        const std::string& selected_cfg = probed.target_cfg;
+        const std::string& probe_reply = probed.probe_reply;
 
         const auto try_idcode_cmd = [&](std::string_view cmd) -> std::optional<std::uint32_t> {
-            const std::string reply = ocd->call(cmd, 2000);
+            const std::string reply = ocd.call(cmd, 2000);
             if (is_openocd_error_reply(reply)) return std::nullopt;
             return parse_openocd_idcode(reply);
         };
@@ -477,11 +529,18 @@ public:
         const std::string lower_cfg = lower_ascii(selected_cfg);
         if (lower_cfg.find("f0") != std::string::npos || lower_cfg.find("g0") != std::string::npos ||
             lower_cfg.find("l0") != std::string::npos) {
-            idcode_cmds = {"mdw 0x40015800", "mdw 0xE0042000", "mdw 0x5C001000", "dap info", "mdw 0xE000ED00"};
+            idcode_cmds = {"capture { mdw 0x40015800 }", "capture { mdw 0xE0042000 }", "capture { mdw 0xE0044000 }",
+                           "capture { mdw 0x5C001000 }", "capture { dap info }",       "capture { mdw 0xE000ED00 }"};
         } else if (lower_cfg.find("h7") != std::string::npos) {
-            idcode_cmds = {"mdw 0x5C001000", "mdw 0xE0042000", "mdw 0x40015800", "dap info", "mdw 0xE000ED00"};
+            idcode_cmds = {"capture { mdw 0x5C001000 }", "capture { mdw 0xE0042000 }", "capture { mdw 0xE0044000 }",
+                           "capture { mdw 0x40015800 }", "capture { dap info }",       "capture { mdw 0xE000ED00 }"};
+        } else if (lower_cfg.find("l5") != std::string::npos || lower_cfg.find("u5") != std::string::npos ||
+                   lower_cfg.find("h5") != std::string::npos) {
+            idcode_cmds = {"capture { mdw 0xE0044000 }", "capture { mdw 0xE0042000 }", "capture { mdw 0x40015800 }",
+                           "capture { mdw 0x5C001000 }", "capture { dap info }",       "capture { mdw 0xE000ED00 }"};
         } else {
-            idcode_cmds = {"mdw 0xE0042000", "mdw 0x40015800", "mdw 0x5C001000", "dap info", "mdw 0xE000ED00"};
+            idcode_cmds = {"capture { mdw 0xE0042000 }", "capture { mdw 0xE0044000 }", "capture { mdw 0x40015800 }",
+                           "capture { mdw 0x5C001000 }", "capture { dap info }",       "capture { mdw 0xE000ED00 }"};
         }
 
         std::optional<std::uint32_t> idcode;
@@ -489,8 +548,7 @@ public:
             if ((idcode = try_idcode_cmd(cmd))) break;
         }
 
-        const std::string probe_reply = ocd->call("flash probe 0", 5000);
-        const std::string banks_reply = ocd->call("flash banks", 2000);
+        const std::string banks_reply = ocd.call("capture { flash banks }", 2000);
 
         std::optional<std::uint32_t> flash_bytes = parse_openocd_flash_size_bytes(probe_reply);
         if (!flash_bytes && !is_openocd_error_reply(banks_reply)) {
@@ -544,13 +602,11 @@ public:
             throw std::runtime_error("cannot write STM32 flash: image does not exist: " + os::to_utf8(image));
         }
         const auto install = require_openocd(tools.home, openocd_package());
-        std::string target_cfg = target_override_from_env();
-        if (target_cfg.empty()) target_cfg = "target/stm32f4x.cfg";
-        OpenOcd ocd = OpenOcd::start(install, select_stm32_probe_args(target_cfg), on_line);
+        auto probed = open_probed_stm32_ocd(install, on_line, "writing STM32 flash");
 
         const std::string prog_cmd =
             std::format("program {} 0x{:08x} verify reset", tcl_quote_path(image), kStm32FlashBase);
-        const std::string prog_reply = ocd.call(prog_cmd, 120000);
+        const std::string prog_reply = probed.ocd.call(prog_cmd, 120000);
         if (is_openocd_error_reply(prog_reply)) {
             throw std::runtime_error(std::format("OpenOCD program failed: {}", trim_ascii(prog_reply)));
         }
@@ -574,7 +630,7 @@ public:
     }
 
     [[nodiscard]] std::vector<std::string> addr2line_names(Arch arch) const override {
-        if (arch == Arch::ArmV7M) return {"arm-none-eabi-addr2line"};
+        if (arch == Arch::ArmV7M || arch == Arch::ArmV6M) return {"arm-none-eabi-addr2line"};
         return {};
     }
 
@@ -665,6 +721,10 @@ public:
         const std::string lower = lower_ascii(target_cfg);
         if (lower.find("stm32") != std::string::npos || lower.find("st_nucleo") != std::string::npos ||
             lower.find("st_discovery") != std::string::npos) {
+            for (const std::string_view m0 : {"stm32f0", "stm32g0", "stm32l0", "nucleo_f0", "nucleo_g0", "nucleo_l0",
+                                              "disco_f0", "disco_g0", "disco_l0"}) {
+                if (lower.find(m0) != std::string::npos) return Arch::ArmV6M;
+            }
             return Arch::ArmV7M;
         }
         return std::nullopt;

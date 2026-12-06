@@ -66,11 +66,26 @@ std::string build_dwt_batch_cmd(std::uint16_t batch_size) {
                        batch_size, kDwtPcsrAddr);
 }
 
+bool is_armv6m_cpuid(std::uint32_t cpuid) noexcept {
+    // ARM implementer = 0x41; PartNo 0xC20 (M0), 0xC21 (M1), 0xC60 (M0+) are ArmV6-M.
+    if (((cpuid >> 24) & 0xFFu) != 0x41u) return false;
+    const unsigned part = (cpuid >> 4) & 0xFFFu;
+    return part == 0xC20u || part == 0xC21u || part == 0xC60u;
+}
+
 bool cpuid_lacks_dwt_pcsr(std::uint32_t cpuid) noexcept {
     // ARM implementer = 0x41; PartNo 0xC20 (M0), 0xC21 (M1), 0xC60 (M0+), 0xD20 (M23) lack full DWT PCSR.
     if (((cpuid >> 24) & 0xFFu) != 0x41u) return false;
     const unsigned part = (cpuid >> 4) & 0xFFFu;
     return part == 0xC20u || part == 0xC21u || part == 0xC60u || part == 0xD20u;
+}
+
+std::optional<Arch> infer_arch_from_families(std::string_view target_name) {
+    if (target_name.empty()) return std::nullopt;
+    for (const Family* f : all_families()) {
+        if (auto a = f->probe_target_arch(target_name)) return a;
+    }
+    return std::nullopt;
 }
 
 bool enable_dwt_trcena(OpenOcd& ocd, int timeout_ms, bool verify_readback) {
@@ -338,7 +353,10 @@ void OpenOcdSource::sample_loop() {
         } else if (mode == ProbeSampleMode::HaltResume) {
             load_targets();
             if (!arch && !targets.empty()) {
-                refine_arch_from_target_type(query_target_type(*ocd_, targets.front(), timeout_ms), arch);
+                arch = infer_arch_from_families(targets.front());
+                if (!arch) {
+                    refine_arch_from_target_type(query_target_type(*ocd_, targets.front(), timeout_ms), arch);
+                }
             }
         } else {
             // Auto mode: avoid touching ARM CoreDebug addresses on architectures that cannot have DWT.
@@ -349,16 +367,21 @@ void OpenOcdSource::sample_loop() {
                 load_targets();
                 std::string target_type;
                 if (!targets.empty()) {
+                    if (!arch) arch = infer_arch_from_families(targets.front());
                     target_type = query_target_type(*ocd_, targets.front(), timeout_ms);
-                    refine_arch_from_target_type(target_type, arch);
                 }
 
-                bool can_try_dwt = is_mock_unknown_reply(target_type) || is_arm_cortex_m_type(target_type);
+                bool can_try_dwt = (!arch || *arch == Arch::ArmV7M) &&
+                                   (is_mock_unknown_reply(target_type) || is_arm_cortex_m_type(target_type));
                 if (can_try_dwt) {
                     const auto cpuid =
                         parse_openocd_u32(ocd_->call(std::format("mrw 0x{:08X}", kCoreDebugCpuidAddr), timeout_ms));
-                    if (cpuid && cpuid_lacks_dwt_pcsr(*cpuid)) can_try_dwt = false;
+                    if (cpuid) {
+                        if (!arch && is_armv6m_cpuid(*cpuid)) arch = Arch::ArmV6M;
+                        if (cpuid_lacks_dwt_pcsr(*cpuid)) can_try_dwt = false;
+                    }
                 }
+                if (!arch) refine_arch_from_target_type(target_type, arch);
                 if (can_try_dwt && enable_dwt_trcena(*ocd_, timeout_ms, true)) {
                     const auto probe_pcsr =
                         parse_openocd_u32(ocd_->call(std::format("mrw 0x{:08X}", kDwtPcsrAddr), timeout_ms));
@@ -432,19 +455,19 @@ void OpenOcdSource::sample_loop() {
                     pending_samples = true;
                 }
             } else {
-                (void)ocd_->call("halt", timeout_ms);
                 for (unsigned c = 0; c < ncores; ++c) {
                     if (!targets.empty()) {
                         (void)ocd_->call(std::format("targets {}", targets[c]), timeout_ms);
                     }
-                    const auto reply = ocd_->call("reg pc", timeout_ms);
+                    (void)ocd_->call("halt", timeout_ms);
+                    const auto reply = ocd_->call("capture { reg pc }", timeout_ms);
                     if (const auto raw = parse_openocd_pc(reply); raw && *raw != 0) {
                         const std::uint32_t pc = map_sampled_pc(*raw);
                         profiler->record(c, &pc, 1, 0);
                         pending_samples = true;
                     }
+                    (void)ocd_->call("resume", timeout_ms);
                 }
-                (void)ocd_->call("resume", timeout_ms);
             }
 
             const auto now = Clock::now();

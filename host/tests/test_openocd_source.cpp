@@ -3,6 +3,8 @@
 #include "aggregate.hpp"
 #include "env.hpp"
 #include "families/esp32.hpp"
+#include "families/rp2040.hpp"
+#include "families/stm32.hpp"
 #include "openocd_source.hpp"
 #include "os/paths.hpp"
 #include "os/socket.hpp"
@@ -361,34 +363,55 @@ void halt_resume_dual_core_and_auto_fallback_checks() {
 
         const std::string rpc = slurp(rpc_log);
         assert(contains(rpc, "target names\n"));
-        assert(contains(rpc, "halt\n"));
-        assert(contains(rpc, "targets esp32.cpu0\n"));
-        assert(contains(rpc, "targets esp32.cpu1\n"));
-        assert(contains(rpc, "reg pc\n"));
-        assert(contains(rpc, "resume\n"));
+        assert(contains(rpc, "targets esp32.cpu0\nhalt\ncapture { reg pc }\nresume\n"));
+        assert(contains(rpc, "targets esp32.cpu1\nhalt\ncapture { reg pc }\nresume\n"));
         assert(!contains(rpc, "0xE000EDFC")); // must not touch ARM CoreDebug on Xtensa
     }
 
-    // 2. Auto fallback on Cortex-M0+ (CPUID 0x410CC601) -> multi-core HaltResume
+    // 2. Auto fallback on Cortex-M0+ (RP2040 dual-core) -> multi-core per-target HaltResume + Arch::ArmV6M
     {
         const fs::path rpc_log = root / "m0_rpc.log";
         os::set_env("FAKE_OPENOCD_RPC_LOG", os::to_utf8(rpc_log));
         os::set_env("FAKE_OPENOCD_TARGETS", "rp2040.core0 rp2040.core1");
         os::set_env("FAKE_OPENOCD_TARGET_TYPE", "cortex_m");
         os::set_env("FAKE_OPENOCD_CPUID", "0x410CC601");
+        os::set_env("FAKE_OPENOCD_REQUIRE_HALT", "1");
         os::set_env("FAKE_OPENOCD_REG_PC_0", "0x20000100");
         os::set_env("FAKE_OPENOCD_REG_PC_1", "0x20000200");
 
         auto src = OpenOcdSource::start(install, {}, {.sample_mode = ProbeSampleMode::Auto, .poll_hz = 100, .flush_interval = 40ms});
         assert(wait_for([&] { return src->effective_sample_mode() != ProbeSampleMode::Auto; }));
         assert(src->effective_sample_mode() == ProbeSampleMode::HaltResume);
-        assert(src->detected_arch() == Arch::ArmV7M);
+        assert(src->detected_arch() == Arch::ArmV6M);
         assert(src->detected_cores() == 2);
         std::this_thread::sleep_for(60ms);
         src->close();
         const auto parsed = FrameReader().feed(drain_until_eof(*src));
         assert(!parsed.frames.empty());
-        assert(!contains(slurp(rpc_log), "mww 0xE000EDFC"));
+        bool saw_core0 = false;
+        bool saw_core1 = false;
+        for (const auto& f : parsed.frames) {
+            assert(f.arch == Arch::ArmV6M);
+            if (f.core == 0) saw_core0 = true;
+            if (f.core == 1) saw_core1 = true;
+        }
+        assert(saw_core0 && saw_core1);
+        const std::string rpc = slurp(rpc_log);
+        assert(contains(rpc, "targets rp2040.core0\nhalt\ncapture { reg pc }\nresume\n"));
+        assert(contains(rpc, "targets rp2040.core1\nhalt\ncapture { reg pc }\nresume\n"));
+        assert(!contains(rpc, "mww 0xE000EDFC"));
+    }
+
+    // 2b. Generic Cortex-M0+ target (unknown name) infers Arch::ArmV6M from CPUID 0x410CC601
+    {
+        os::set_env("FAKE_OPENOCD_TARGETS", "generic_m0.cpu");
+        os::set_env("FAKE_OPENOCD_TARGET_TYPE", "cortex_m");
+        os::set_env("FAKE_OPENOCD_CPUID", "0x410CC601");
+        auto src = OpenOcdSource::start(install, {}, {.sample_mode = ProbeSampleMode::Auto, .poll_hz = 100, .flush_interval = 40ms});
+        assert(wait_for([&] { return src->effective_sample_mode() != ProbeSampleMode::Auto; }));
+        assert(src->effective_sample_mode() == ProbeSampleMode::HaltResume);
+        assert(src->detected_arch() == Arch::ArmV6M);
+        src->close();
     }
 
     // 3. Auto fallback when DEMCR.TRCENA cannot be enabled (read-only)
@@ -434,7 +457,7 @@ void halt_resume_dual_core_and_auto_fallback_checks() {
         assert(!parsed.frames.empty());
         const std::string rpc = slurp(rpc_log);
         assert(contains(rpc, "target names\n"));
-        assert(contains(rpc, "reg pc\n"));
+        assert(contains(rpc, "capture { reg pc }\n"));
         assert(!contains(rpc, "targets "));
     }
 
@@ -574,6 +597,131 @@ void error_disconnect_timeout_and_injection_checks() {
     fs::remove_all(root);
 }
 
+void stm32_rp2040_host_fix_checks() {
+    // 1. Arch routing and ArmV6M support in registry / stm32 / rp2040
+    const Family& stm = stm32_family();
+    const Family& rp = rp2040_family();
+    assert(family_for_arch(Arch::ArmV6M) == &rp);
+    assert(family_for_arch(Arch::ArmV7M) == &stm);
+    assert(stm.handles_arch(Arch::ArmV6M) && stm.handles_arch(Arch::ArmV7M));
+    assert(rp.handles_arch(Arch::ArmV6M) && rp.handles_arch(Arch::ArmV7M));
+    assert(stm.addr2line_names(Arch::ArmV6M) == (std::vector<std::string>{"arm-none-eabi-addr2line"}));
+    assert(rp.addr2line_names(Arch::ArmV6M) == (std::vector<std::string>{"arm-none-eabi-addr2line"}));
+    assert(stm.probe_target_arch("target/stm32f0x.cfg") == Arch::ArmV6M);
+    assert(stm.probe_target_arch("target/stm32g0x.cfg") == Arch::ArmV6M);
+    assert(stm.probe_target_arch("target/stm32l0.cfg") == Arch::ArmV6M);
+    assert(stm.probe_target_arch("target/stm32f4x.cfg") == Arch::ArmV7M);
+    assert(rp.probe_target_arch("target/rp2040.cfg") == Arch::ArmV6M);
+
+    const auto root = fresh_dir("malgrind_cmhost_fixes");
+
+    // 2. STM32 upload_protocol omits --upload-port for non-serial uploaders (stlink/mbed/blackmagic/jlink)
+    {
+        const fs::path proj_dir = root / "stm_proj";
+        write_file(proj_dir / "platformio.ini",
+                   "[env:stlink_env]\nplatform = ststm32\nframework = arduino\nupload_protocol = stlink\n"
+                   "[env:jlink_env]\nplatform = ststm32\nframework = stm32cube\nupload_protocol = jlink\n"
+                   "[env:mbed_env]\nplatform = ststm32\nframework = arduino\nupload_protocol = mbed\n"
+                   "[env:bmp_env]\nplatform = ststm32\nframework = arduino\nupload_protocol = blackmagic\n"
+                   "[env:serial_env]\nplatform = ststm32\nframework = arduino\nupload_protocol = serial\n"
+                   "[env:default_env]\nplatform = ststm32\nframework = stm32cube\n");
+        std::string why;
+        const auto proj = read_project(proj_dir, why);
+        assert(proj);
+        const fs::path agent_root = root / "agent_root";
+        write_file(agent_root / "agent/stm32/inject.py", "# stub\n");
+        write_file(agent_root / "agent/stm32/autostart.cpp", "// stub\n");
+        const ToolContext tools{{}, "/opt/pio", agent_root};
+
+        for (const char* env_name : {"stlink_env", "jlink_env", "mbed_env", "bmp_env"}) {
+            const auto cmds = stm.agent_commands(tools, *proj, env_name, "/dev/ttyACM0", {}, false);
+            assert(std::ranges::find(cmds.upload.argv, "--upload-port") == cmds.upload.argv.end());
+            assert(std::ranges::find(cmds.upload.argv, "/dev/ttyACM0") == cmds.upload.argv.end());
+        }
+        for (const char* env_name : {"serial_env", "default_env"}) {
+            const auto cmds = stm.agent_commands(tools, *proj, env_name, "/dev/ttyACM0", {}, false);
+            assert(std::ranges::find(cmds.upload.argv, "--upload-port") != cmds.upload.argv.end());
+            assert(std::ranges::find(cmds.upload.argv, "/dev/ttyACM0") != cmds.upload.argv.end());
+        }
+    }
+
+    // 3. STM32 identify + write_flash candidate probing with capture{} and 0xE0044000 (L5/U5/H5)
+    {
+        ScopedEnv save_path("PATH", "");
+        ScopedEnv save_core("PLATFORMIO_CORE_DIR", std::nullopt);
+        ScopedEnv save_drive("SystemDrive", std::nullopt);
+        ScopedEnv save_rpc("FAKE_OPENOCD_RPC_LOG", std::nullopt);
+        ScopedEnv save_only("FAKE_OPENOCD_ONLY_TARGET", std::nullopt);
+        ScopedEnv save_id("FAKE_OPENOCD_IDCODE", std::nullopt);
+        ScopedEnv save_target("MALGRIND_STM32_TARGET", std::nullopt);
+
+        const auto home = root / "home_stm";
+        const auto pkg = home / ".platformio/packages/tool-openocd";
+        const auto exe = pkg / "bin" / os::exe_name("openocd");
+        fs::create_directories(exe.parent_path());
+        fs::copy_file(MALGRIND_FAKE_TOOL, exe, fs::copy_options::overwrite_existing);
+        if constexpr (os::kind() != os::Kind::Windows) fs::permissions(exe, fs::perms::owner_all);
+        write_file(pkg / "scripts/interface/stlink.cfg", "# stlink\n");
+
+        const auto rpc_log = root / "stm_probe_rpc.log";
+        os::set_env("FAKE_OPENOCD_RPC_LOG", os::to_utf8(rpc_log));
+        os::set_env("FAKE_OPENOCD_ONLY_TARGET", "target/stm32l5x.cfg");
+        os::set_env("FAKE_OPENOCD_IDCODE", "0x10006472"); // STM32L5
+
+        const ToolContext tools{home, {}, {}};
+        const BoardIdentity id = stm.identify(tools, "", {});
+        assert(id.chip == "STM32L5");
+        assert(id.key == "10006472-00080000");
+        const std::string rpc = slurp(rpc_log);
+        assert(contains(rpc, "capture { flash probe 0 }\n"));
+        assert(contains(rpc, "capture { mdw 0xE0044000 }\n"));
+        assert(contains(rpc, "capture { flash banks }\n"));
+
+        fs::remove(rpc_log);
+        const fs::path img = root / "fw.bin";
+        write_file(img, "dummy firmware");
+        stm.write_flash(tools, "", img, {});
+        const std::string wr_rpc = slurp(rpc_log);
+        assert(contains(wr_rpc, "capture { flash probe 0 }\n"));
+        assert(contains(wr_rpc, "program "));
+        assert(contains(wr_rpc, "0x08000000 verify reset\n"));
+    }
+
+    // 4. RP2040 picotool save (-t bin) and load (-t bin -o 0x10000000) with -f retry fallback
+    {
+        ScopedEnv save_path("PATH", "");
+        ScopedEnv save_core("PLATFORMIO_CORE_DIR", std::nullopt);
+        ScopedEnv save_drive("SystemDrive", std::nullopt);
+        ScopedEnv save_log("FAKE_LOG", std::nullopt);
+        ScopedEnv save_req_force("FAKE_PICOTOOL_REQUIRE_FORCE", std::nullopt);
+
+        const auto home = root / "home_rp";
+        const auto pico_pkg = home / ".platformio/packages/tool-picotool";
+        const auto pico_exe = pico_pkg / os::exe_name("picotool");
+        fs::create_directories(pico_exe.parent_path());
+        fs::copy_file(MALGRIND_FAKE_TOOL, pico_exe, fs::copy_options::overwrite_existing);
+        if constexpr (os::kind() != os::Kind::Windows) fs::permissions(pico_exe, fs::perms::owner_all);
+
+        const auto tool_log = root / "picotool.log";
+        os::set_env("FAKE_LOG", os::to_utf8(tool_log));
+        const ToolContext tools{home, {}, {}};
+
+        const fs::path dump = root / "rp_dump.bin";
+        rp.read_flash(tools, "", {"20002927-00010000", 65536u, "RP2040"}, dump, {});
+        assert(fs::exists(dump) && fs::file_size(dump) == 65536u);
+        assert(contains(slurp(tool_log), "picotool save -r 0x10000000 0x10010000 -t bin "));
+
+        fs::remove(tool_log);
+        os::set_env("FAKE_PICOTOOL_REQUIRE_FORCE", "1");
+        rp.write_flash(tools, "", dump, {});
+        const std::string load_log = slurp(tool_log);
+        assert(contains(load_log, "picotool load -v -x -t bin -o 0x10000000 "));
+        assert(contains(load_log, "picotool load -v -x -f -t bin -o 0x10000000 "));
+    }
+
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -581,5 +729,6 @@ int main() {
     dwt_pcsr_end_to_end_checks();
     halt_resume_dual_core_and_auto_fallback_checks();
     error_disconnect_timeout_and_injection_checks();
+    stm32_rp2040_host_fix_checks();
     std::puts("openocd_source ok");
 }

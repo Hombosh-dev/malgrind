@@ -27,7 +27,7 @@ struct OpenOcdInstall {
 //       3. POSIX only: home / ".local/bin" / exe_name("openocd")
 //   - When `package` is "tool-openocd" (default):
 //       1. PATH (via os::find_in_path("openocd"))
-//       2. PlatformIO packages under os::platformio_core_dirs(home): packages/tool-openocd, then packages/tool-openocd*
+//       2. PlatformIO packages under os::platformio_core_dirs(home): packages/tool-openocd, then packages/tool-openocd@*
 //       3. POSIX only: home / ".local/bin" / exe_name("openocd")
 // `scripts` is the first directory under the package (depth <= 3) containing interface/stlink.cfg (or standard
 // relative script directories for PATH / local installs).

@@ -430,6 +430,8 @@ int run_picotool(const std::vector<std::string>& args) {
                 start_addr = parse_u32(args[i + 1]);
                 end_addr = parse_u32(args[i + 2]);
                 i += 2;
+            } else if (args[i] == "-t" && i + 1 < args.size()) {
+                ++i;
             } else if (!args[i].empty() && args[i][0] == '-') {
                 continue;
             } else {
@@ -457,18 +459,26 @@ int run_picotool(const std::vector<std::string>& args) {
         std::string image_path;
         bool verify = false;
         bool reboot = false;
+        bool force = false;
         for (std::size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "-v") {
                 verify = true;
             } else if (args[i] == "-x") {
                 reboot = true;
-            } else if (args[i] == "-o" && i + 1 < args.size()) {
+            } else if (args[i] == "-f") {
+                force = true;
+            } else if ((args[i] == "-o" || args[i] == "-t") && i + 1 < args.size()) {
                 ++i;
             } else if (!args[i].empty() && args[i][0] == '-') {
                 continue;
             } else {
                 image_path = args[i];
             }
+        }
+        if (os::get_env("FAKE_PICOTOOL_REQUIRE_FORCE") == "1" && !force) {
+            std::fprintf(stderr, "The device was asked to reboot into BOOTSEL mode, but the command failed.\n");
+            std::fflush(stderr);
+            return 1;
         }
         std::error_code ec;
         if (image_path.empty() || !fs::is_regular_file(os::from_utf8(image_path), ec)) {
@@ -483,6 +493,16 @@ int run_picotool(const std::vector<std::string>& args) {
 
     std::fprintf(stderr, "Error: unknown picotool subcommand\n");
     return 1;
+}
+
+std::string_view unwrap_capture(std::string_view cmd) {
+    cmd = trim_ws(cmd);
+    if (!cmd.starts_with("capture")) return cmd;
+    std::string_view rest = trim_ws(cmd.substr(7));
+    if (rest.size() >= 2 && rest.front() == '{' && rest.back() == '}') {
+        return trim_ws(rest.substr(1, rest.size() - 2));
+    }
+    return cmd;
 }
 
 int run_openocd(const std::vector<std::string>& args) {
@@ -561,7 +581,12 @@ int run_openocd(const std::vector<std::string>& args) {
         targets = {"stm32f4x.cpu"};
     }
     std::size_t current_target = 0;
-    bool halted = false;
+    std::vector<bool> halted(std::max<std::size_t>(1, targets.size()), false);
+    const auto only_target = os::get_env("FAKE_OPENOCD_ONLY_TARGET");
+    const bool target_cfg_matches = !only_target || only_target->empty() ||
+                                    std::ranges::any_of(args, [&](const std::string& a) {
+                                        return a.find(*only_target) != std::string::npos;
+                                    });
 
     std::unordered_map<std::uint32_t, std::uint32_t> mem;
     mem[0xE000ED00u] = is_rp2040 ? 0x410CC601u : 0x410FC241u; // ARM Cortex-M0+ or Cortex-M4 CPUID
@@ -631,6 +656,7 @@ int run_openocd(const std::vector<std::string>& args) {
             if (*n == 0) continue;
             for (auto cmd = codec.feed(std::string_view(buf.data(), *n)); cmd; cmd = codec.feed({})) {
                 append_env_log("FAKE_OPENOCD_RPC_LOG", *cmd + "\n");
+                *cmd = std::string(unwrap_capture(*cmd));
                 if (*cmd == "shutdown") {
                     if (ignore_shutdown) {
                         while (std::chrono::steady_clock::now() < deadline) {
@@ -670,7 +696,7 @@ int run_openocd(const std::vector<std::string>& args) {
                     }
                 } else if (*cmd == "flash probe 0") {
                     const auto fail = os::get_env("FAKE_OPENOCD_FAIL");
-                    if (fail && *fail == "flash_probe") {
+                    if ((fail && *fail == "flash_probe") || !target_cfg_matches) {
                         (void)client->write_all(malgrind::host::TclRpcCodec::request("Error: flash probe failed"));
                     } else if (const auto custom = os::get_env("FAKE_OPENOCD_FLASH_PROBE");
                                custom && !custom->empty()) {
@@ -749,8 +775,8 @@ int run_openocd(const std::vector<std::string>& args) {
                         (void)client->write_all(malgrind::host::TclRpcCodec::request("Error: invalid mdw address"));
                     } else if (os::get_env("FAKE_OPENOCD_MDW_FAIL") == "1") {
                         (void)client->write_all(malgrind::host::TclRpcCodec::request("Error: memory read failed"));
-                    } else if (*addr == 0xE0042000u || *addr == 0x40015800u || *addr == 0x5C001000u ||
-                               *addr == 0x40000000u) {
+                    } else if (*addr == 0xE0042000u || *addr == 0xE0044000u || *addr == 0x40015800u ||
+                               *addr == 0x5C001000u || *addr == 0x40000000u) {
                         const auto id_env = os::get_env("FAKE_OPENOCD_IDCODE");
                         if (id_env && *id_env == "none") {
                             (void)client->write_all(malgrind::host::TclRpcCodec::request("Error: memory read failed"));
@@ -799,16 +825,18 @@ int run_openocd(const std::vector<std::string>& args) {
                         (void)client->write_all(malgrind::host::TclRpcCodec::request("Error: target not found"));
                     }
                 } else if (*cmd == "halt") {
-                    halted = true;
+                    const std::size_t idx = current_target < halted.size() ? current_target : 0;
+                    halted[idx] = true;
                     (void)client->write_all(malgrind::host::TclRpcCodec::request(""));
                 } else if (*cmd == "resume") {
-                    halted = false;
+                    const std::size_t idx = current_target < halted.size() ? current_target : 0;
+                    halted[idx] = false;
                     (void)client->write_all(malgrind::host::TclRpcCodec::request(""));
                 } else if (*cmd == "reg pc") {
-                    if (require_halt && !halted) {
+                    const std::size_t idx = current_target < pc_seqs.size() ? current_target : 0;
+                    if (require_halt && (idx >= halted.size() || !halted[idx])) {
                         (void)client->write_all(malgrind::host::TclRpcCodec::request("Target not halted"));
                     } else {
-                        const std::size_t idx = current_target < pc_seqs.size() ? current_target : 0;
                         const auto& seq = pc_seqs[idx];
                         const std::string& val = seq[pc_idx[idx] % seq.size()];
                         ++pc_idx[idx];
