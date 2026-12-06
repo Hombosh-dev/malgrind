@@ -30,9 +30,16 @@ struct ScanRange {
     std::uintptr_t end = 0;
 };
 
-// `blocks[0..n)` sorted by address, not overlapping, n <= 0xFFFF; `work` has room for n entries. Sets `state` and `min_ref`.
+struct ScanOptions {
+    void (*on_chunk)(void* ctx) = nullptr;
+    void* chunk_ctx = nullptr;
+    std::size_t chunk_words = 8192;
+};
+
+// `blocks[0..n)` sorted by address, not overlapping; `work` has room for n entries. Sets `state` and `min_ref`.
 // ponytail: lost cycles come out all-indirect (no block is "the" leaked one); dead stack slots may keep a block
 // reachable (a false negative, never a false leak).
-void leak_scan(ScanBlock* blocks, std::size_t n, const ScanRange* roots, std::size_t nroots, std::uint16_t* work) noexcept;
+void leak_scan(ScanBlock* blocks, std::size_t n, const ScanRange* roots, std::size_t nroots,
+               std::uint32_t* work, ScanOptions opts = {}) noexcept;
 
 } // namespace malgrind

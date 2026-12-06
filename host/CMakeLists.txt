@@ -169,6 +169,9 @@ target_link_libraries(test_probe_config PRIVATE malgrind_host)
 malgrind_add_test(cortexm tests/test_cortexm.cpp)
 target_link_libraries(test_cortexm PRIVATE malgrind_platform_cortexm malgrind_host)
 
+malgrind_add_test(cortexm_memcheck tests/test_cortexm.cpp)
+target_link_libraries(test_cortexm_memcheck PRIVATE malgrind_platform_cortexm_memcheck malgrind_host)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     malgrind_add_test(access tests/test_access.cpp)
     target_link_libraries(test_access PRIVATE malgrind_host)

@@ -293,6 +293,7 @@ export type LeakKind = 'definitely' | 'indirectly' | 'possibly';
 
 export interface LeakGroup {
   kind: LeakKind;
+  region?: string;
   stack: string[];
   count: number;
   bytes: number;
@@ -317,6 +318,10 @@ export interface LeakScan {
   reachable_bytes: number;
   /** Lost blocks in this scan (a leak is listed once the scan before it agrees). */
   lost: number;
+  /** Total lost blocks before agent-side truncation (absent on older recordings). */
+  lost_untruncated?: number;
+  /** Scan wall-clock duration on the target in microseconds (0 or absent on older recordings). */
+  scan_us?: number;
   /** Lost blocks whose allocation was not seen (made before profiling started): counted, not listed. */
   untracked: number;
   confirmed: boolean;

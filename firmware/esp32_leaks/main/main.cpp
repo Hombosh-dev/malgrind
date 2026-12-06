@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -95,6 +97,62 @@ void churn_task(void*) {
     }
 }
 
+#ifdef BENCH_LIVE_BLOCKS
+struct BenchBlock {
+    BenchBlock* next;
+    void* peer;
+    std::uint32_t tag;
+    std::uint8_t payload[48];
+};
+
+BenchBlock* g_bench_head = nullptr;
+#ifdef EXT_RAM_BSS_ATTR
+EXT_RAM_BSS_ATTR void* g_ext_bss_root = nullptr;
+#endif
+
+[[gnu::noinline]] void bench_leak_external() {
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+        void* p = heap_caps_malloc(128, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (p) touch(p, 128);
+    }
+}
+
+void bench_populate_task(void*) {
+    const bool has_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
+#ifdef EXT_RAM_BSS_ATTR
+    g_ext_bss_root = heap_caps_malloc(256, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (g_ext_bss_root) touch(g_ext_bss_root, 256);
+#endif
+    BenchBlock* prev = nullptr;
+    int created = 0;
+    for (int i = 0; i < BENCH_LIVE_BLOCKS; ++i) {
+        const std::uint32_t caps = (has_psram && (i % 2 == 0))
+                                       ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+                                       : (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        auto* blk = static_cast<BenchBlock*>(heap_caps_malloc(sizeof(BenchBlock), caps));
+        if (!blk && has_psram) {
+            blk = static_cast<BenchBlock*>(heap_caps_malloc(sizeof(BenchBlock), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        if (!blk) break;
+        std::memset(blk, static_cast<int>(i & 0xff), sizeof(BenchBlock));
+        blk->next = prev;
+        blk->peer = prev ? static_cast<void*>(prev) : g_kept; // cross-region link between internal and external
+        blk->tag = static_cast<std::uint32_t>(i);
+        prev = blk;
+        ++created;
+        if ((i & 31) == 31) vTaskDelay(pdMS_TO_TICKS(10)); // pace allocations so event queue stays smooth
+    }
+    g_bench_head = prev;
+    ESP_LOGI(kTag, "bench ready: %d/%d live blocks (psram=%d)", created, BENCH_LIVE_BLOCKS, has_psram ? 1 : 0);
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        bench_leak_external();
+        scrub_stack();
+    }
+}
+#endif
+
 } // namespace
 
 extern "C" void app_main() {
@@ -102,4 +160,7 @@ extern "C" void app_main() {
     xTaskCreate(stack_holder_task, "stack_holder", 3072, nullptr, 3, nullptr);
     xTaskCreate(leaker_task, "leaker", 4096, nullptr, 3, nullptr);
     xTaskCreate(churn_task, "churn", 3072, nullptr, 3, nullptr);
+#ifdef BENCH_LIVE_BLOCKS
+    xTaskCreate(bench_populate_task, "bench_pop", 4096, nullptr, 2, nullptr);
+#endif
 }

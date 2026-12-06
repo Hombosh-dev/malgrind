@@ -519,7 +519,7 @@ void stm32_metadata_and_usb() {
     const Family& stm = stm32_family();
     assert(stm.id() == "stm32" && stm.name() == "STM32 (Cortex-M)");
     const auto caps = stm.caps();
-    assert(caps.agent && caps.backup && caps.identify && !caps.identify_resets_board && !caps.memcheck);
+    assert(caps.agent && caps.backup && caps.identify && !caps.identify_resets_board && caps.memcheck);
     assert(stm.handles_arch(Arch::ArmV7M));
     assert(!stm.handles_arch(Arch::Xtensa) && !stm.handles_arch(Arch::RiscV32) && !stm.handles_arch(Arch::Host));
     assert(stm.agent_baud() == 115200);
@@ -702,6 +702,11 @@ void stm32_agent_commands_and_image() {
         {.telemetry_transport = "usart2", .telemetry_baud = 460800}, false);
     assert(std::ranges::find(custom_telem.build.env, "MALGRIND_TELEMETRY_TRANSPORT=usart2") != custom_telem.build.env.end());
     assert(std::ranges::find(custom_telem.build.env, "MALGRIND_TELEMETRY_BAUD=460800") != custom_telem.build.env.end());
+    assert(std::ranges::find(custom_telem.build.env, "MALGRIND_MEMCHECK=1") == custom_telem.build.env.end());
+
+    const auto mc_cmds = stm.agent_commands(tools, *proj, "nucleo_f401re", "/dev/ttyACM0", {.check_memory = true}, false);
+    assert(std::ranges::find(mc_cmds.build.env, "MALGRIND_MEMCHECK=1") != mc_cmds.build.env.end());
+    assert(std::ranges::find(mc_cmds.upload.env, "MALGRIND_MEMCHECK=1") != mc_cmds.upload.env.end());
 
     // Missing agent files throw cleanly
     bool missing_threw = false;
@@ -877,7 +882,7 @@ void rp2040_metadata_and_usb() {
     const Family& rp = rp2040_family();
     assert(rp.id() == "rp2040" && rp.name() == "RP2040 (Raspberry Pi Pico)");
     const auto caps = rp.caps();
-    assert(caps.agent && caps.backup && caps.identify && !caps.identify_resets_board && !caps.memcheck);
+    assert(caps.agent && caps.backup && caps.identify && !caps.identify_resets_board && caps.memcheck);
     assert(rp.handles_arch(Arch::ArmV7M));
     assert(!rp.handles_arch(Arch::Xtensa) && !rp.handles_arch(Arch::RiscV32) && !rp.handles_arch(Arch::Host));
     assert(rp.agent_baud() == 115200);
@@ -1026,6 +1031,11 @@ void rp2040_agent_commands_and_image() {
     assert(std::ranges::find(uart_cmds.build.env, "MALGRIND_TELEMETRY_BAUD=460800") != uart_cmds.build.env.end());
     assert(std::ranges::find(uart_cmds.build.env, "MALGRIND_TELEMETRY_TX_PIN=8") != uart_cmds.build.env.end());
     assert(std::ranges::find(uart_cmds.build.env, "MALGRIND_TELEMETRY_RX_PIN=9") != uart_cmds.build.env.end());
+    assert(std::ranges::find(uart_cmds.build.env, "MALGRIND_MEMCHECK=1") == uart_cmds.build.env.end());
+
+    const auto mc_cmds = rp.agent_commands(tools, *proj, "pico", "/dev/ttyACM0", {.check_memory = true}, false);
+    assert(std::ranges::find(mc_cmds.build.env, "MALGRIND_MEMCHECK=1") != mc_cmds.build.env.end());
+    assert(std::ranges::find(mc_cmds.upload.env, "MALGRIND_MEMCHECK=1") != mc_cmds.upload.env.end());
 
     bool missing_threw = false;
     try {

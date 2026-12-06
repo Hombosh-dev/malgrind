@@ -114,6 +114,12 @@ extern "C" {
 extern "C" [[gnu::weak]] extern std::uint32_t SystemCoreClock;
 extern "C" [[gnu::weak]] extern char _end;
 extern "C" [[gnu::weak]] extern char _estack;
+#ifdef MALGRIND_MEMCHECK
+extern "C" [[gnu::weak]] extern char _sdata;
+extern "C" [[gnu::weak]] extern char _edata;
+extern "C" [[gnu::weak]] extern char _sbss;
+extern "C" [[gnu::weak]] extern char _ebss;
+#endif
 extern "C" void __wrap_SysTick_Handler() noexcept;
 extern "C" void __real_SysTick_Handler() noexcept;
 #endif
@@ -384,8 +390,100 @@ bool init_agent(std::uint32_t cpu_hz) noexcept {
 #if MALGRIND_STM32_HAS_MALLINFO
     cfg.heap_stats = heap_stats_cb;
 #endif
+#ifdef MALGRIND_MEMCHECK
+    cfg.lock = [](void*) noexcept -> std::uint32_t { return irq_save(); };
+    cfg.unlock = [](void*, std::uint32_t tok) noexcept { irq_restore(tok); };
+    cfg.in_isr = [](void*) noexcept -> bool { return in_isr_context(); };
+    cfg.time_us = [](void*) noexcept -> std::uint32_t {
+#if (defined(__arm__) || defined(__thumb__)) && !defined(__ARM_ARCH_6M__) && !defined(__ARM_ARCH_8M_BASE__)
+        if (kHasDwtCyccnt && g_init_cpu_hz >= 1'000'000u) {
+            const std::uint32_t cyc = *reinterpret_cast<const volatile std::uint32_t*>(0xE0001004u);
+            return cyc / (g_init_cpu_hz / 1'000'000u);
+        }
+#endif
+        return millis_cb(nullptr) * 1000u;
+    };
+    cfg.collect_roots = [](void*, malgrind::ScanRange* out, std::size_t max_n) noexcept -> std::size_t {
+        std::size_t n = 0;
+        std::uintptr_t mc_b = 0, mc_e = 0;
+        malgrind_cortexm_scratch_span(&mc_b, &mc_e);
+        const std::uintptr_t tx_b = reinterpret_cast<std::uintptr_t>(g_tx_ring);
+        const std::uintptr_t tx_e = tx_b + sizeof(g_tx_ring);
+
+        auto add_excluding = [&](std::uintptr_t b, std::uintptr_t e) noexcept {
+            if (e <= b || n >= max_n) return;
+            // Subtract up to 2 skip spans (mc_b..mc_e and tx_b..tx_e).
+            malgrind::ScanRange segs[4]{{b, e}};
+            std::size_t nsegs = 1;
+            const malgrind::ScanRange skips[2]{{mc_b, mc_e}, {tx_b, tx_e}};
+            for (const auto& sk : skips) {
+                if (sk.end <= sk.begin) continue;
+                malgrind::ScanRange next[4]{};
+                std::size_t nnext = 0;
+                for (std::size_t i = 0; i < nsegs; ++i) {
+                    const auto& s = segs[i];
+                    if (sk.end <= s.begin || sk.begin >= s.end) {
+                        if (nnext < 4u) next[nnext++] = s;
+                    } else {
+                        if (sk.begin > s.begin && nnext < 4u) next[nnext++] = {s.begin, sk.begin};
+                        if (sk.end < s.end && nnext < 4u) next[nnext++] = {sk.end, s.end};
+                    }
+                }
+                nsegs = nnext;
+                for (std::size_t i = 0; i < nsegs; ++i) segs[i] = next[i];
+            }
+            for (std::size_t i = 0; i < nsegs && n < max_n; ++i) out[n++] = segs[i];
+        };
+
+#if defined(__arm__) || defined(__thumb__)
+        if (&_sdata != nullptr && &_edata != nullptr && &_edata > &_sdata) {
+            add_excluding(reinterpret_cast<std::uintptr_t>(&_sdata), reinterpret_cast<std::uintptr_t>(&_edata));
+        }
+        if (&_sbss != nullptr && &_ebss != nullptr && &_ebss > &_sbss) {
+            add_excluding(reinterpret_cast<std::uintptr_t>(&_sbss), reinterpret_cast<std::uintptr_t>(&_ebss));
+        }
+        if (&_estack != nullptr) {
+            volatile std::uintptr_t sp_probe = 0;
+            const std::uintptr_t sp = reinterpret_cast<std::uintptr_t>(&sp_probe);
+            const std::uintptr_t top = reinterpret_cast<std::uintptr_t>(&_estack);
+            if (top > sp && n < max_n) out[n++] = {sp, top};
+        }
+#else
+        (void)add_excluding;
+#endif
+        return n;
+    };
+#endif
     return malgrind_cortexm_init(cfg);
 }
+
+#ifdef MALGRIND_MEMCHECK
+int g_alloc_hook_depth = 0;
+
+struct AllocHookGuard {
+    bool active;
+    AllocHookGuard() noexcept {
+        const std::uint32_t primask = irq_save();
+        active = (g_alloc_hook_depth++ == 0);
+        irq_restore(primask);
+    }
+    ~AllocHookGuard() noexcept {
+        const std::uint32_t primask = irq_save();
+        --g_alloc_hook_depth;
+        irq_restore(primask);
+    }
+};
+
+void maybe_coop_poll() noexcept {
+    if (in_isr_context() || !g_initialized.load(std::memory_order_acquire)) return;
+    const std::uint32_t now_ms = g_tick_ms.load(std::memory_order_relaxed);
+    const std::uint32_t last_main = g_last_main_poll_ms.load(std::memory_order_relaxed);
+    if (!g_has_main_poll.load(std::memory_order_acquire) ||
+        static_cast<std::uint32_t>(now_ms - last_main) >= kIsrPollGateMs) {
+        malgrind_stm32_poll();
+    }
+}
+#endif
 
 } // namespace
 
@@ -556,6 +654,78 @@ extern "C" [[gnu::naked, gnu::used]] void __wrap_SysTick_Handler() noexcept {
         ".word malgrind_stm32_next_systick\n"
         "5:\n"
         ".word __real_SysTick_Handler\n");
+}
+#endif
+
+#ifdef MALGRIND_MEMCHECK
+struct _reent;
+extern "C" {
+void* __real__malloc_r(struct _reent* r, std::size_t size);
+void* __real__calloc_r(struct _reent* r, std::size_t nmemb, std::size_t size);
+void* __real__realloc_r(struct _reent* r, void* ptr, std::size_t size);
+void __real__free_r(struct _reent* r, void* ptr);
+
+void* __wrap__malloc_r(struct _reent* r, std::size_t size) {
+    const std::uint32_t ret_pc =
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+    AllocHookGuard guard;
+    void* p = __real__malloc_r(r, size);
+    if (guard.active) {
+        if (p != nullptr) {
+            malgrind_cortexm_record_alloc(reinterpret_cast<std::uintptr_t>(p), size, ret_pc);
+        } else if (size > 0u) {
+            malgrind_cortexm_record_error(malgrind::kErrAllocFailed, static_cast<std::uint32_t>(size), ret_pc);
+        }
+        maybe_coop_poll();
+    }
+    return p;
+}
+
+void* __wrap__calloc_r(struct _reent* r, std::size_t nmemb, std::size_t size) {
+    const std::uint32_t ret_pc =
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+    AllocHookGuard guard;
+    void* p = __real__calloc_r(r, nmemb, size);
+    if (guard.active) {
+        const std::size_t total = nmemb * size;
+        if (p != nullptr) {
+            malgrind_cortexm_record_alloc(reinterpret_cast<std::uintptr_t>(p), total, ret_pc);
+        } else if (total > 0u) {
+            malgrind_cortexm_record_error(malgrind::kErrAllocFailed, static_cast<std::uint32_t>(total), ret_pc);
+        }
+        maybe_coop_poll();
+    }
+    return p;
+}
+
+void* __wrap__realloc_r(struct _reent* r, void* ptr, std::size_t size) {
+    const std::uint32_t ret_pc =
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+    AllocHookGuard guard;
+    void* p = __real__realloc_r(r, ptr, size);
+    if (guard.active) {
+        if (p != nullptr) {
+            if (ptr != nullptr && ptr != p) {
+                malgrind_cortexm_record_free(reinterpret_cast<std::uintptr_t>(ptr));
+            }
+            malgrind_cortexm_record_alloc(reinterpret_cast<std::uintptr_t>(p), size, ret_pc);
+        } else if (size == 0u && ptr != nullptr) {
+            malgrind_cortexm_record_free(reinterpret_cast<std::uintptr_t>(ptr));
+        } else if (size > 0u) {
+            malgrind_cortexm_record_error(malgrind::kErrAllocFailed, static_cast<std::uint32_t>(size), ret_pc);
+        }
+        maybe_coop_poll();
+    }
+    return p;
+}
+
+void __wrap__free_r(struct _reent* r, void* ptr) {
+    AllocHookGuard guard;
+    if (guard.active && ptr != nullptr) {
+        malgrind_cortexm_record_free(reinterpret_cast<std::uintptr_t>(ptr));
+    }
+    __real__free_r(r, ptr);
+}
 }
 #endif
 

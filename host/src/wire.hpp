@@ -105,7 +105,15 @@ struct LeakScanPart {
     std::vector<malgrind::LeakEntry> entries;
 };
 
-using AgentMessage = std::variant<Hello, HeapStats, TaskStats, AllocBatch, AgentError, LeakScanPart>;
+struct ScanMeta {
+    std::uint32_t seq{};
+    std::uint32_t scan_us{};
+    std::uint8_t regions_mask{};
+    std::uint16_t lost_untruncated{};
+    std::vector<malgrind::ScanMetaRange> ranges;
+};
+
+using AgentMessage = std::variant<Hello, HeapStats, TaskStats, AllocBatch, AgentError, LeakScanPart, ScanMeta>;
 
 using malgrind::Command;
 

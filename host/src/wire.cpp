@@ -191,6 +191,26 @@ std::optional<LeakScanPart> decode_leaks(Cursor& c) {
     return part;
 }
 
+std::optional<ScanMeta> decode_scan_meta(Cursor& c) {
+    ScanMeta meta;
+    meta.seq = c.take(4);
+    meta.scan_us = c.take(4);
+    meta.regions_mask = static_cast<std::uint8_t>(c.take(1));
+    meta.lost_untruncated = static_cast<std::uint16_t>(c.take(2));
+    const auto n = c.take(1);
+    if (!c.ok || n > 4u || c.remaining() < std::size_t{n} * 9u) return std::nullopt;
+    meta.ranges.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        malgrind::ScanMetaRange r;
+        r.region = static_cast<std::uint8_t>(c.take(1));
+        r.begin = c.take(4);
+        r.end = c.take(4);
+        meta.ranges.push_back(r);
+    }
+    if (!c.ok || !c.at_end()) return std::nullopt;
+    return meta;
+}
+
 enum class DecodeOutcome { Ok, UnknownKind, Invalid };
 
 template <class T>
@@ -224,9 +244,10 @@ DecodeOutcome dispatch_body(std::span<const std::uint8_t> body, FrameReader::Res
         case kKindHeap:   return push_message(decode_heap(c), out);
         case kKindTasks:  return push_message(decode_tasks(c), out);
         case kKindAllocs: return push_message(decode_allocs(c), out);
-        case kKindError:  return push_message(decode_error(c), out);
-        case kKindLeaks:  return push_message(decode_leaks(c), out);
-        default:          return DecodeOutcome::UnknownKind;
+        case kKindError:    return push_message(decode_error(c), out);
+        case kKindLeaks:    return push_message(decode_leaks(c), out);
+        case kKindScanMeta: return push_message(decode_scan_meta(c), out);
+        default:            return DecodeOutcome::UnknownKind;
     }
 }
 

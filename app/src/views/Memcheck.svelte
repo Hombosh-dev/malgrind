@@ -3,8 +3,10 @@
   import {
     errorLabel,
     formatAgeMs,
+    formatScanDuration,
     LEAK_KINDS,
     leakFrame,
+    regionLabel,
     sortLeaks,
     type LeakSortKey,
     type SortDir,
@@ -54,7 +56,7 @@
   const leakRows = $derived.by(() => {
     const seen = new Map<string, number>();
     return sortedLeaks.map((leak) => {
-      const base = leak.stack.join('\0');
+      const base = `${leak.kind}\0${leak.region ?? ''}\0${leak.stack.join('\0')}`;
       const occ = seen.get(base) ?? 0;
       seen.set(base, occ + 1);
       const rowKey = occ === 0 ? base : `${base}#${occ}`;
@@ -75,8 +77,12 @@
   const scanLine = $derived.by(() => {
     const scan = data?.scan;
     if (!scan) return 'Waiting for the first scan: the agent looks for lost memory every 5 s.';
-    let line = `Scan at ${formatClockMs(scan.t_ms)}: ${scan.blocks} blocks, ${formatBytes(scan.reachable_bytes)} still reachable.`;
+    const dur = formatScanDuration(scan.scan_us);
+    let line = `Scan at ${formatClockMs(scan.t_ms)}: ${scan.blocks} blocks, ${formatBytes(scan.reachable_bytes)} still reachable${dur ? ` (took ${dur})` : ''}.`;
     if (!scan.confirmed) line += ' A leak is listed once two scans in a row agree.';
+    if (scan.lost_untruncated && scan.lost_untruncated > scan.lost) {
+      line += ` Showing ${scan.lost} of ${scan.lost_untruncated} lost blocks.`;
+    }
     if (scan.untracked > 0) {
       line += ` ${scan.untracked} lost ${scan.untracked === 1 ? 'block was' : 'blocks were'} allocated before profiling started and ${scan.untracked === 1 ? 'is' : 'are'} not listed.`;
     }
@@ -260,6 +266,9 @@
                     >
                       {LEAK_KINDS[leak.kind].label}
                     </span>
+                    {#if leak.region}
+                      <span class="region-badge">{regionLabel(leak.region)}</span>
+                    {/if}
                   </td>
                   <td class="num">{formatBytes(leak.bytes)}</td>
                   <td class="num">{leak.count}</td>
@@ -574,6 +583,18 @@
     color: var(--leak-possible);
     background: color-mix(in srgb, var(--leak-possible) 12%, var(--panel));
     border: 1px solid color-mix(in srgb, var(--leak-possible) 30%, transparent);
+  }
+  .region-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    white-space: nowrap;
   }
   .loc-btn {
     display: inline-flex;

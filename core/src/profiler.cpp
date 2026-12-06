@@ -160,6 +160,23 @@ std::size_t encode_leaks(std::uint8_t* dst, std::size_t cap, const LeakPart& par
     });
 }
 
+std::size_t encode_scan_meta(std::uint8_t* dst, std::size_t cap, const ScanMeta& meta) noexcept {
+    if (meta.n_ranges > 4u) return 0;
+    const std::size_t payload_len = 4u + 4u + 1u + 2u + 1u + std::size_t{meta.n_ranges} * 9u;
+    return encode_v2_frame(dst, cap, kKindScanMeta, payload_len, [&](Out& o) noexcept {
+        o.u32(meta.seq);
+        o.u32(meta.scan_us);
+        o.u8(meta.regions_mask);
+        o.u16(meta.lost_untruncated);
+        o.u8(meta.n_ranges);
+        for (std::uint8_t i = 0; i < meta.n_ranges; ++i) {
+            o.u8(meta.ranges[i].region);
+            o.u32(meta.ranges[i].begin);
+            o.u32(meta.ranges[i].end);
+        }
+    });
+}
+
 std::size_t encode_error(std::uint8_t* dst, std::size_t cap, const ErrorEvent& err) noexcept {
     if (err.depth > kMaxDepth) return 0;
     const std::size_t payload_len = 2u + 4u + 1u + 4u + kTaskNameLen + 1u + 4u * err.depth;

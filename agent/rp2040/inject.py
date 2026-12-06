@@ -69,6 +69,10 @@ rx_pin = os.environ.get("MALGRIND_TELEMETRY_RX_PIN", "").strip()
 if rx_pin:
     defines.append(("MALGRIND_RP2040_UART_RX_PIN", rx_pin))
 
+memcheck = os.environ.get("MALGRIND_MEMCHECK", "").strip() == "1"
+if memcheck:
+    defines.append(("MALGRIND_MEMCHECK", "1"))
+
 malgrind_env.AppendUnique(CPPDEFINES=defines)
 
 sources = [
@@ -77,6 +81,11 @@ sources = [
     ("cortexm", os.path.join(platforms_dir, "cortexm", "src", "cortexm.cpp")),
     ("rp2040", os.path.join(agent_dir, "autostart.cpp")),
 ]
+if memcheck:
+    sources.extend([
+        ("core", os.path.join(core_dir, "src", "events.cpp")),
+        ("core", os.path.join(core_dir, "src", "leakscan.cpp")),
+    ])
 
 objs = []
 for subdir, src_path in sources:
@@ -86,9 +95,17 @@ for subdir, src_path in sources:
 
 env.Append(PIOBUILDFILES=objs)  # noqa: F821
 
-env.Append(  # noqa: F821
-    LINKFLAGS=[
-        "-Wl,--wrap=isr_systick",
-        "-Wl,-u,malgrind_rp2040_autostart_link",
-    ]
-)
+linkflags = [
+    "-Wl,--wrap=isr_systick",
+    "-Wl,-u,malgrind_rp2040_autostart_link",
+]
+if memcheck:
+    # Wrap reentrant newlib _*_r symbols (not malloc/free, which pico_malloc already wraps).
+    linkflags.extend([
+        "-Wl,--wrap=_malloc_r",
+        "-Wl,--wrap=_calloc_r",
+        "-Wl,--wrap=_realloc_r",
+        "-Wl,--wrap=_free_r",
+    ])
+
+env.Append(LINKFLAGS=linkflags)  # noqa: F821

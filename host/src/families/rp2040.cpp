@@ -510,7 +510,7 @@ public:
     [[nodiscard]] std::string_view id() const override { return "rp2040"; }
     [[nodiscard]] std::string_view name() const override { return "RP2040 (Raspberry Pi Pico)"; }
     [[nodiscard]] FamilyCaps caps() const override {
-        return {.agent = true, .backup = true, .identify = true, .identify_resets_board = false, .memcheck = false};
+        return {.agent = true, .backup = true, .identify = true, .identify_resets_board = false, .memcheck = true};
     }
     [[nodiscard]] bool handles_arch(Arch arch) const override {
         return arch == Arch::ArmV7M || arch == Arch::ArmV6M;
@@ -624,6 +624,9 @@ public:
             if (settings.telemetry_rx_pin >= 0) {
                 env_vars.push_back("MALGRIND_TELEMETRY_RX_PIN=" + std::to_string(settings.telemetry_rx_pin));
             }
+        }
+        if (settings.check_memory) {
+            env_vars.push_back("MALGRIND_MEMCHECK=1");
         }
 
         return {{std::move(build_argv), env_vars},
