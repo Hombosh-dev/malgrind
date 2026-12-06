@@ -9,6 +9,7 @@
 #include "stream.hpp"
 #include "wire.hpp"
 
+#include "malgrind/leakscan.hpp"
 #include "malgrind/profiler.hpp"
 
 #include <nlohmann/json.hpp>
@@ -265,6 +266,25 @@ void test_v1_and_v2_wire() {
             assert(res.messages.size() == 1 && std::get<Hello>(res.messages[0]).seq == 10);
             assert(res.text.size() >= 4 && res.text.starts_with("MLC1"));
         }
+    }
+
+    // 5b. A leak-scan part (kind LEAKS) decodes into LeakScanPart.
+    {
+        const LeakEntry entries[2] = {{.addr = 0x3ffb1000, .size = 96, .min_ref = 0, .cls = kLeakDefinite},
+                                      {.addr = 0x3ffb2000, .size = 48, .min_ref = 0x3ffb2008, .cls = kLeakPossible}};
+        const LeakPart in{.seq = 7, .t_ms = 5000, .last = true, .blocks = 300, .reachable_bytes = 40000, .lost_total = 2};
+        std::array<std::uint8_t, 128> buf{};
+        const auto n = encode_leaks(buf.data(), buf.size(), in, entries, 2);
+        assert(n > 0);
+        const auto res = FrameReader().feed(std::span(buf.data(), n));
+        assert(res.text.empty() && res.messages.size() == 1);
+        const auto& part = std::get<LeakScanPart>(res.messages[0]);
+        assert(part.seq == 7 && part.t_ms == 5000 && part.last && part.blocks == 300 && part.reachable_bytes == 40000);
+        assert(part.lost_total == 2 && part.entries.size() == 2);
+        assert(part.entries[0].addr == 0x3ffb1000 && part.entries[0].cls == kLeakDefinite);
+        assert(part.entries[1].size == 48 && part.entries[1].cls == kLeakPossible && part.entries[1].min_ref == 0x3ffb2008);
+        buf[n - 6] ^= 1; // a flipped bit: the CRC rejects it
+        assert(FrameReader().feed(std::span(buf.data(), n)).messages.empty());
     }
 
     // 6. encode_command -> CommandParser round-trip and FrameReader ignores COMMAND frames.

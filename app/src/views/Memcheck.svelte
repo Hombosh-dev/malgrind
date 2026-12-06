@@ -1,10 +1,9 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
   import { formatBytes } from '../lib/format';
   import {
-    clampLeakAgeS,
     errorLabel,
     formatAgeMs,
+    LEAK_KINDS,
     leakFrame,
     sortLeaks,
     type LeakSortKey,
@@ -15,10 +14,23 @@
 
   interface Props {
     data: MemcheckData | null;
-    leakAgeS: number;
-    onLeakAgeChange(age: number): void;
+    /** Ask the live agent for a scan now; undefined when the run is not live. */
+    onScan?(): Promise<void>;
   }
-  let { data, leakAgeS = 30, onLeakAgeChange }: Props = $props();
+  let { data, onScan }: Props = $props();
+
+  // The button waits a little: the agent answers within a second or so, and a double click would scan twice.
+  let scanning = $state(false);
+  async function scanNow() {
+    if (!onScan || scanning) return;
+    scanning = true;
+    try {
+      await onScan();
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    } finally {
+      scanning = false;
+    }
+  }
 
   interface ColumnSpec {
     key: LeakSortKey;
@@ -38,14 +50,6 @@
   let sortKey = $state<LeakSortKey>('kind');
   let sortDir = $state<SortDir>('asc');
   let expandedStacks = $state<Record<string, boolean>>({});
-  let ageInput = $state(untrack(() => String(clampLeakAgeS(leakAgeS))));
-  let ageFocused = false;
-
-  $effect(() => {
-    const normalized = clampLeakAgeS(leakAgeS);
-    if (!ageFocused) ageInput = String(normalized);
-  });
-
   const sortedLeaks = $derived(data ? sortLeaks(data.leaks, sortKey, sortDir) : []);
   const leakRows = $derived.by(() => {
     const seen = new Map<string, number>();
@@ -61,8 +65,29 @@
   const definiteCount = $derived(
     data ? data.leaks.reduce((n, leak) => n + (leak.kind === 'definitely' ? 1 : 0), 0) : 0,
   );
+  const indirectCount = $derived(
+    data ? data.leaks.reduce((n, leak) => n + (leak.kind === 'indirectly' ? 1 : 0), 0) : 0,
+  );
   const possibleCount = $derived(
     data ? data.leaks.reduce((n, leak) => n + (leak.kind === 'possibly' ? 1 : 0), 0) : 0,
+  );
+
+  const scanLine = $derived.by(() => {
+    const scan = data?.scan;
+    if (!scan) return 'Waiting for the first scan: the agent looks for lost memory every 5 s.';
+    let line = `Scan at ${formatClockMs(scan.t_ms)}: ${scan.blocks} blocks, ${formatBytes(scan.reachable_bytes)} still reachable.`;
+    if (!scan.confirmed) line += ' A leak is listed once two scans in a row agree.';
+    if (scan.untracked > 0) {
+      line += ` ${scan.untracked} lost ${scan.untracked === 1 ? 'block was' : 'blocks were'} allocated before profiling started and ${scan.untracked === 1 ? 'is' : 'are'} not listed.`;
+    }
+    return line;
+  });
+  const noLeaksText = $derived(
+    !data?.scan
+      ? 'Waiting for the first scan.'
+      : !data.scan.confirmed
+        ? 'Waiting for a second scan to confirm.'
+        : 'No leaks found: every live block is reachable.',
   );
 
   function toggleSort(col: ColumnSpec) {
@@ -88,29 +113,6 @@
     expandedStacks[rowKey] = !expandedStacks[rowKey];
   }
 
-  function handleAgeInput(value: string) {
-    ageInput = value;
-    const trimmed = value.trim();
-    if (trimmed === '') return;
-    const parsed = Number(trimmed);
-    if (!Number.isFinite(parsed)) return;
-    const clamped = clampLeakAgeS(parsed);
-    if (clamped !== leakAgeS) onLeakAgeChange(clamped);
-  }
-
-  function handleAgeBlur() {
-    ageFocused = false;
-    const trimmed = ageInput.trim();
-    if (trimmed === '') {
-      ageInput = String(clampLeakAgeS(leakAgeS));
-      return;
-    }
-    const parsed = Number(trimmed);
-    const clamped = Number.isFinite(parsed) ? clampLeakAgeS(parsed) : clampLeakAgeS(leakAgeS);
-    ageInput = String(clamped);
-    if (clamped !== leakAgeS) onLeakAgeChange(clamped);
-  }
-
   function traceFrames(stack: readonly string[]): string[] {
     return [...stack].reverse();
   }
@@ -127,11 +129,15 @@
           <strong class="metric-val" class:bad={data.errors.length > 0}>{data.errors.length}</strong>
         </div>
         <div class="metric">
-          <span class="metric-label">Definite leaks</span>
+          <span class="metric-label">Definitely lost</span>
           <strong class="metric-val" class:bad={definiteCount > 0}>{definiteCount}</strong>
         </div>
         <div class="metric">
-          <span class="metric-label">Possible leaks</span>
+          <span class="metric-label">Indirectly lost</span>
+          <strong class="metric-val">{indirectCount}</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Possibly lost</span>
           <strong class="metric-val">{possibleCount}</strong>
         </div>
         <div class="metric">
@@ -141,20 +147,21 @@
           </strong>
         </div>
       </div>
+    </div>
 
-      <label class="age-control">
-        <span>Leak age (s)</span>
-        <input
-          type="number"
-          min="0"
-          step="1"
-          inputmode="numeric"
-          value={ageInput}
-          onfocus={() => (ageFocused = true)}
-          oninput={(e) => handleAgeInput(e.currentTarget.value)}
-          onblur={handleAgeBlur}
-        />
-      </label>
+    <div class="scan-row">
+      <p class="muted scan-line">{scanLine}</p>
+      {#if onScan}
+        <button
+          type="button"
+          class="btn small"
+          disabled={scanning}
+          onclick={scanNow}
+          title="Scans the target's memory now instead of waiting for the next periodic scan. It can make the target drop a few samples for a moment, and it does not stop your program."
+        >
+          {scanning ? 'Scanning...' : 'Scan now'}
+        </button>
+      {/if}
     </div>
 
     {#if data.dropped > 0}
@@ -210,7 +217,7 @@
       </div>
 
       {#if leakRows.length === 0}
-        <p class="muted section-empty">No live allocations remaining at this point.</p>
+        <p class="muted section-empty">{noLeaksText}</p>
       {:else}
         <div class="table-wrap">
           <table>
@@ -244,8 +251,14 @@
                   onclick={() => toggleExpand(rowKey)}
                 >
                   <td class="status-cell">
-                    <span class="pill" class:definite={leak.kind === 'definitely'} class:possible={leak.kind === 'possibly'}>
-                      {leak.kind === 'definitely' ? 'Definitely' : 'Possibly'}
+                    <span
+                      class="pill"
+                      class:definite={leak.kind === 'definitely'}
+                      class:indirect={leak.kind === 'indirectly'}
+                      class:possible={leak.kind === 'possibly'}
+                      title={LEAK_KINDS[leak.kind].hint}
+                    >
+                      {LEAK_KINDS[leak.kind].label}
                     </span>
                   </td>
                   <td class="num">{formatBytes(leak.bytes)}</td>
@@ -344,26 +357,15 @@
   .metric-val.bad {
     color: var(--danger);
   }
-  .age-control {
-    display: inline-flex;
+  .scan-row {
+    display: flex;
     align-items: center;
-    gap: 8px;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .scan-line {
+    margin: 0;
     font-size: 12.5px;
-    color: var(--muted);
-  }
-  .age-control input {
-    width: 74px;
-    padding: 5px 8px;
-    font: 13px var(--mono);
-    color: var(--fg);
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    text-align: right;
-  }
-  .age-control input:focus {
-    outline: none;
-    border-color: var(--accent);
   }
   .dropped-banner {
     padding: 9px 14px;
@@ -562,6 +564,11 @@
     color: var(--danger);
     background: color-mix(in srgb, var(--danger) 14%, var(--panel));
     border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  }
+  .pill.indirect {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   }
   .pill.possible {
     color: var(--leak-possible);

@@ -235,6 +235,7 @@ private:
         if (cmd == "probe_run") return probe_run(req);
         if (cmd == "agent_start") return agent_start_command(req);
         if (cmd == "agent_stop") return agent_stop_command();
+        if (cmd == "agent_scan") return agent_scan_command();
         if (cmd == "stop") {
             set_session(nullptr);
             return json::object();
@@ -345,17 +346,7 @@ private:
             return session ? session->tasks_json(q.window, q.at) : R"({"tasks":[]})";
         }
         if (cmd == "memcheck") {
-            unsigned leak_age_s = 30;
-            if (req.contains("leak_age_s") && !req["leak_age_s"].is_null()) {
-                if (!req["leak_age_s"].is_number_integer()) throw std::runtime_error("invalid argument: leak_age_s");
-                const auto v = req["leak_age_s"].get<long long>();
-                if (v < 0 || v > std::numeric_limits<unsigned>::max()) {
-                    throw std::runtime_error("invalid argument: leak_age_s out of range");
-                }
-                leak_age_s = static_cast<unsigned>(v);
-            }
-            return session ? session->memcheck_json(q.at, leak_age_s)
-                           : R"({"leaks":[],"errors":[],"dropped":0,"live_bytes":0,"live_allocs":0})";
+            return session ? session->memcheck_json(q.at) : R"({"leaks":[],"scan":null,"errors":[],"dropped":0,"live_bytes":0,"live_allocs":0})";
         }
         auto result =
             session ? session->functions(q.core, q.window, q.at, opt_str_arg(req, "focus").value_or("")) : std::nullopt;
@@ -379,6 +370,14 @@ private:
         }
         const auto session = current();
         if (!session || !session->live() || !session->agent_start(rate_hz, analyses)) {
+            throw std::runtime_error("no run is live");
+        }
+        return json::object();
+    }
+
+    json agent_scan_command() {
+        const auto session = current();
+        if (!session || !session->live() || !session->agent_scan()) {
             throw std::runtime_error("no run is live");
         }
         return json::object();

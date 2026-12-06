@@ -233,21 +233,21 @@ void esptool_command_line() {
     ScopedEnv save_drive("SystemDrive", std::nullopt);
     const auto home = fresh("malgrind_pio_esptool");
     write(home / "pio", "#!/usr/bin/env python3\n");
-    assert(!esptool(home / "pio", home, "/dev/ttyUSB0", {"chip_id"})); // no esptool package yet
+    assert(!esptool(home / "pio", home, "/dev/ttyUSB0", 921600, {"chip_id"})); // no esptool package yet
     write(home / ".platformio" / "packages" / "tool-esptoolpy" / "esptool.py", "");
     const auto script = os::to_utf8(home / ".platformio" / "packages" / "tool-esptoolpy" / "esptool.py");
     if constexpr (os::kind() != os::Kind::Windows) {
-        const auto inv = esptool(home / "pio", home, "/dev/ttyUSB0", {"read_flash", "0", "4096", "out.bin"});
+        const auto inv = esptool(home / "pio", home, "/dev/ttyUSB0", 921600, {"read_flash", "0", "4096", "out.bin"});
         assert(inv && inv->env.empty());
         // the interpreter is the two words of the shebang line, then the script, the connection, the command
         assert((inv->argv == std::vector<std::string>{"/usr/bin/env", "python3", script, "--port", "/dev/ttyUSB0", "--baud", "921600",
                                                       "read_flash", "0", "4096", "out.bin"}));
         write(home / "notscript", "binary");
-        assert(!esptool(home / "notscript", home, "p", {}));
+        assert(!esptool(home / "notscript", home, "p", 921600, {}));
     }
     const auto penv_py = os::venv_bin(home / ".platformio" / "penv") / os::exe_name("python");
     write(penv_py, "");
-    const auto inv = esptool(home / "pio", home, "/dev/ttyUSB0", {"read_flash", "0", "4096", "out.bin"});
+    const auto inv = esptool(home / "pio", home, "/dev/ttyUSB0", 921600, {"read_flash", "0", "4096", "out.bin"});
     assert(inv && inv->env.empty());
     assert((inv->argv == std::vector<std::string>{os::to_utf8(penv_py), script, "--port", "/dev/ttyUSB0", "--baud", "921600",
                                                   "read_flash", "0", "4096", "out.bin"}));

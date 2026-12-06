@@ -272,7 +272,7 @@ export interface TasksData {
   tasks: TaskRow[];
 }
 
-export type LeakKind = 'definitely' | 'possibly';
+export type LeakKind = 'definitely' | 'indirectly' | 'possibly';
 
 export interface LeakGroup {
   kind: LeakKind;
@@ -293,8 +293,21 @@ export interface MemoryErrorRow {
   stack: string[];
 }
 
+/** The newest reachability scan the agent sent (at the scrubbed time, if any). */
+export interface LeakScan {
+  t_ms: number;
+  blocks: number;
+  reachable_bytes: number;
+  /** Lost blocks in this scan (a leak is listed once the scan before it agrees). */
+  lost: number;
+  /** Lost blocks whose allocation was not seen (made before profiling started): counted, not listed. */
+  untracked: number;
+  confirmed: boolean;
+}
+
 export interface MemcheckData {
   leaks: LeakGroup[];
+  scan: LeakScan | null;
   errors: MemoryErrorRow[];
   dropped: number;
   live_bytes: number;

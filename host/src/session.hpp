@@ -58,13 +58,13 @@ public:
                                                        std::optional<Aggregator::Ms> at, std::string_view focus) const;
     [[nodiscard]] std::string memory_json(Aggregator::Ms window, std::optional<Aggregator::Ms> at = std::nullopt) const;
     [[nodiscard]] std::string tasks_json(Aggregator::Ms window, std::optional<Aggregator::Ms> at = std::nullopt) const;
-    [[nodiscard]] std::string memcheck_json(std::optional<Aggregator::Ms> at = std::nullopt,
-                                            unsigned leak_age_s = 30) const;
+    [[nodiscard]] std::string memcheck_json(std::optional<Aggregator::Ms> at = std::nullopt) const;
 
     [[nodiscard]] std::uint32_t caps() const { return caps_.load(); }
     [[nodiscard]] std::uint8_t agent_state() const { return agent_state_.load(); }
     bool agent_start(std::uint16_t rate_hz = 0, std::uint32_t analyses = 0);
     bool agent_stop();
+    bool agent_scan(); // a leak scan now (memcheck builds); false if nothing is live
 
     // Folded stacks ("core0;main;f;g 12" per line), the input of flamegraph.pl and speedscope. nullopt before the first frame.
     [[nodiscard]] std::optional<std::string> folded(std::optional<unsigned> core = std::nullopt,

@@ -147,7 +147,7 @@ std::string TaskTable::json(Ms window, std::optional<Ms> at) const {
             .state = acc.state,
             .cpu_pct = cpu_pct,
             .stack_hwm = acc.min_stack_hwm,
-            .warn = acc.min_stack_hwm < 512u,
+            .warn = acc.min_stack_hwm < 256u,
         });
     }
 

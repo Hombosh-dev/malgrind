@@ -139,6 +139,27 @@ std::size_t encode_allocs(std::uint8_t* dst, std::size_t cap, std::uint16_t seq,
     });
 }
 
+std::size_t encode_leaks(std::uint8_t* dst, std::size_t cap, const LeakPart& part, const LeakEntry* entries,
+                         std::size_t n) noexcept {
+    if (n > 0xFFFFu || (n > 0 && !entries)) return 0;
+    const std::size_t payload_len = 2u + 4u + 1u + 4u + 4u + 4u + 2u + n * 13u;
+    return encode_v2_frame(dst, cap, kKindLeaks, payload_len, [&](Out& o) noexcept {
+        o.u16(part.seq);
+        o.u32(part.t_ms);
+        o.u8(part.last ? 1u : 0u);
+        o.u32(part.blocks);
+        o.u32(part.reachable_bytes);
+        o.u32(part.lost_total);
+        o.u16(static_cast<std::uint16_t>(n));
+        for (std::size_t i = 0; i < n; ++i) {
+            o.u32(entries[i].addr);
+            o.u32(entries[i].size);
+            o.u8(entries[i].cls);
+            o.u32(entries[i].min_ref);
+        }
+    });
+}
+
 std::size_t encode_error(std::uint8_t* dst, std::size_t cap, const ErrorEvent& err) noexcept {
     if (err.depth > kMaxDepth) return 0;
     const std::size_t payload_len = 2u + 4u + 1u + 4u + kTaskNameLen + 1u + 4u * err.depth;

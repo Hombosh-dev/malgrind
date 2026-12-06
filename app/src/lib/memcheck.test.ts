@@ -1,19 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
-  clampLeakAgeS,
   errorLabel,
   formatAgeMs,
+  LEAK_KINDS,
   leakFrame,
   memcheckProblemCount,
   sortLeaks,
 } from './memcheck';
 import type { LeakGroup, MemcheckData } from './types';
 
+
 describe('memcheckProblemCount', () => {
   it('returns 0 for null or clean data (ignoring possible leaks)', () => {
     expect(memcheckProblemCount(null)).toBe(0);
     const clean: MemcheckData = {
       leaks: [{ kind: 'possibly', stack: ['main', 'buf'], count: 5, bytes: 1024, oldest_ms: 100 }],
+      scan: null,
       errors: [],
       dropped: 0,
       live_bytes: 1024,
@@ -28,7 +30,9 @@ describe('memcheckProblemCount', () => {
         { kind: 'definitely', stack: ['main', 'leak_a'], count: 10, bytes: 640, oldest_ms: 500 },
         { kind: 'possibly', stack: ['main', 'cache'], count: 2, bytes: 128, oldest_ms: 9000 },
         { kind: 'definitely', stack: ['main', 'leak_b'], count: 1, bytes: 64, oldest_ms: 200 },
+        { kind: 'indirectly', stack: ['main', 'leak_c'], count: 1, bytes: 32, oldest_ms: 300 },
       ],
+      scan: null,
       errors: [
         { t_ms: 1200, code: 1, kind: 'heap_corrupt', arg: 0, name: 'worker', stack: ['worker'] },
         { t_ms: 2400, code: 3, kind: 'alloc_failed', arg: 4096, name: 'net', stack: ['net'] },
@@ -56,17 +60,6 @@ describe('leakFrame', () => {
     expect(leakFrame([])).toBe('');
     expect(leakFrame(['app_main'])).toBe('app_main');
     expect(leakFrame(['app_main', 'worker', 'alloc_buf'])).toBe('alloc_buf');
-  });
-});
-
-describe('clampLeakAgeS', () => {
-  it('clamps non-finite, negative, and fractional values to non-negative integers', () => {
-    expect(clampLeakAgeS(Number.NaN)).toBe(30);
-    expect(clampLeakAgeS(Number.POSITIVE_INFINITY)).toBe(30);
-    expect(clampLeakAgeS(-10)).toBe(0);
-    expect(clampLeakAgeS(0)).toBe(0);
-    expect(clampLeakAgeS(12.6)).toBe(13);
-    expect(clampLeakAgeS(45)).toBe(45);
   });
 });
 
@@ -147,5 +140,18 @@ describe('sortLeaks', () => {
       'possibly:alpha',
       'possibly:empty',
     ]);
+  });
+});
+
+describe('leak kinds', () => {
+  it('orders definitely, indirectly, possibly and labels them like valgrind', () => {
+    const mixed: LeakGroup[] = [
+      { kind: 'possibly', stack: ['a'], count: 1, bytes: 900, oldest_ms: 1 },
+      { kind: 'indirectly', stack: ['b'], count: 1, bytes: 800, oldest_ms: 1 },
+      { kind: 'definitely', stack: ['c'], count: 1, bytes: 10, oldest_ms: 1 },
+    ];
+    expect(sortLeaks(mixed, 'kind', 'asc').map((r) => r.kind)).toEqual(['definitely', 'indirectly', 'possibly']);
+    expect(sortLeaks(mixed, 'kind', 'desc').map((r) => r.kind)).toEqual(['possibly', 'indirectly', 'definitely']);
+    expect(Object.values(LEAK_KINDS).map((k) => k.label)).toEqual(['Definitely lost', 'Indirectly lost', 'Possibly lost']);
   });
 });

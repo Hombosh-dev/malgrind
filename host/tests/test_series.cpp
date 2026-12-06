@@ -91,7 +91,7 @@ void task_table_checks() {
         .tasks = {
             {0x1001, "alpha", 5, 0, 1, 0, 1024},
             {0x1002, "beta", 3, 0xff, 2, 0, 600},
-            {0x1003, "gamma", 1, 1, 0, 0, 512},
+            {0x1003, "gamma", 1, 1, 0, 0, 256},
         },
     });
 
@@ -101,30 +101,30 @@ void task_table_checks() {
     // Equal cpu_pct (0.0) -> sorted ascending by name: alpha, beta, gamma.
     assert(initial["tasks"][0]["name"] == "alpha");
     assert(initial["tasks"][1]["name"] == "beta" && initial["tasks"][1]["core"].is_null());
-    assert(initial["tasks"][2]["name"] == "gamma" && initial["tasks"][2]["stack_hwm"] == 512 && initial["tasks"][2]["warn"] == false);
+    assert(initial["tasks"][2]["name"] == "gamma" && initial["tasks"][2]["stack_hwm"] == 256 && initial["tasks"][2]["warn"] == false);
 
-    // Snapshot at 2000ms: total_runtime = 1000; alpha=300, beta=300, gamma=400; beta drops stack_hwm to 400 (<512).
+    // Snapshot at 2000ms: total_runtime = 1000; alpha=300, beta=300, gamma=400; beta drops stack_hwm to 200 (<256).
     tt.add(TaskStats{
         .seq = 2,
         .t_ms = 2000,
         .total_runtime = 1000,
         .tasks = {
             {0x1001, "alpha_renamed", 6, 0, 2, 300, 900},
-            {0x1002, "beta", 4, 0xff, 1, 300, 400},
-            {0x1003, "gamma", 1, 1, 0, 400, 512},
+            {0x1002, "beta", 4, 0xff, 1, 300, 200},
+            {0x1003, "gamma", 1, 1, 0, 400, 256},
         },
     });
 
-    // Snapshot at 4000ms: total_runtime = 1000; alpha=500, beta=100, gamma=400; beta recovers stack_hwm=512 (latest),
-    // but min across [1000, 4000] is still 400 (<512 -> warn=true).
+    // Snapshot at 4000ms: total_runtime = 1000; alpha=500, beta=100, gamma=400; beta recovers stack_hwm=256 (latest),
+    // but min across [1000, 4000] is still 200 (<256 -> warn=true).
     tt.add(TaskStats{
         .seq = 3,
         .t_ms = 4000,
         .total_runtime = 1000,
         .tasks = {
             {0x1001, "alpha_renamed", 7, 1, 1, 500, 1000},
-            {0x1002, "beta", 4, 0xff, 3, 100, 512},
-            {0x1003, "gamma", 1, 1, 0, 400, 511},
+            {0x1002, "beta", 4, 0xff, 3, 100, 256},
+            {0x1003, "gamma", 1, 1, 0, 400, 255},
         },
     });
 
@@ -141,18 +141,18 @@ void task_table_checks() {
 
     assert(t1["handle"] == 0x1003 && t1["name"] == "gamma");
     assert(std::abs(t1["cpu_pct"].get<double>() - 40.0) < 1e-6);
-    assert(t1["stack_hwm"] == 511 && t1["warn"] == true);
+    assert(t1["stack_hwm"] == 255 && t1["warn"] == true);
 
     assert(t2["handle"] == 0x1002 && t2["name"] == "beta" && t2["core"].is_null() && t2["state"] == 3);
     assert(std::abs(t2["cpu_pct"].get<double>() - 20.0) < 1e-6);
-    assert(t2["stack_hwm"] == 400 && t2["warn"] == true);
+    assert(t2["stack_hwm"] == 200 && t2["warn"] == true);
 
-    // Window = 1s at latest (4000ms) covers only snapshot at 4000ms: alpha=50%, gamma=40%, beta=10%, beta stack_hwm=512 (no warn).
+    // Window = 1s at latest (4000ms) covers only snapshot at 4000ms: alpha=50%, gamma=40%, beta=10%, beta stack_hwm=256 (no warn).
     const auto recent = json::parse(tt.json(1s));
     assert(recent["tasks"][0]["name"] == "alpha_renamed" && std::abs(recent["tasks"][0]["cpu_pct"].get<double>() - 50.0) < 1e-6);
     assert(recent["tasks"][1]["name"] == "gamma" && std::abs(recent["tasks"][1]["cpu_pct"].get<double>() - 40.0) < 1e-6);
     assert(recent["tasks"][2]["name"] == "beta" && std::abs(recent["tasks"][2]["cpu_pct"].get<double>() - 10.0) < 1e-6);
-    assert(recent["tasks"][2]["stack_hwm"] == 512 && recent["tasks"][2]["warn"] == false);
+    assert(recent["tasks"][2]["stack_hwm"] == 256 && recent["tasks"][2]["warn"] == false);
 
     // Scrubbed at = 2500ms with window = 2s covers [1000, 2000]: gamma=40%, alpha_renamed=30%, beta=30%.
     const auto scrubbed = json::parse(tt.json(2s, 2500ms));
