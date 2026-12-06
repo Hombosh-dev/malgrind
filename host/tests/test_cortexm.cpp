@@ -178,7 +178,11 @@ void test_depth2_and_exc_return_filtering() {
 
     const auto res = drain_tx(h);
     assert(res.text.empty());
-    assert(res.messages.empty());
+    assert(res.messages.size() == 1);
+    {
+        const auto& hello = std::get<malgrind::host::Hello>(res.messages[0]);
+        assert(hello.arch == malgrind::Arch::ArmV7M && hello.state == 1 && hello.rate_hz == 997);
+    }
     assert(res.frames.size() == 1);
 
     const auto& frame = res.frames[0];
@@ -470,7 +474,8 @@ void test_active_boot_dual_core_and_millis_wraparound() {
     malgrind_cortexm_poll();
 
     const auto res = drain_tx(h);
-    assert(res.messages.empty());
+    assert(res.messages.size() == 1);
+    assert(std::get<malgrind::host::Hello>(res.messages[0]).state == 1);
     assert(res.frames.size() == 2);
     assert(res.frames[0].arch == malgrind::Arch::ArmV7M);
     assert(res.frames[0].ncores == 2 && res.frames[0].core == 0);
@@ -485,6 +490,247 @@ void test_active_boot_dual_core_and_millis_wraparound() {
     assert(res.frames[1].stacks[0].pcs == (std::vector<std::uint32_t>{0x10003000u}));
 }
 
+void test_armv6m_and_set_cpu_hz_preserves_state() {
+    assert(malgrind::host::arch_name(malgrind::Arch::ArmV6M) == "armv6m");
+    MockHarness h;
+    const CortexMConfig cfg{
+        .target_name = "rp2040",
+        .cpu_hz = 16'000'000,
+        .rate_hz = 500,
+        .start_sampling = true,
+        .num_cores = 1,
+        .has_dwt_cyccnt = false,
+        .ctx = &h,
+        .write_bytes = mock_write,
+        .read_bytes = mock_read,
+        .cycle_counter = mock_cycles,
+        .millis = mock_millis,
+        .on_state_change = mock_on_state_change,
+        .arch = malgrind::Arch::ArmV6M,
+        .tick_hz = 1000,
+    };
+    assert(malgrind_cortexm_init(cfg));
+
+    const ExceptionFrame f = make_frame(0x10001001u, 0x10002001u);
+    malgrind_cortexm_sample_isr(0, &f);
+
+    // Boot PLL lock updates cpu_hz without clobbering sampling state, rate, or buffered samples.
+    malgrind_cortexm_set_cpu_hz(125'000'000);
+
+    h.now_ms = 250;
+    malgrind_cortexm_poll();
+
+    const auto res = drain_tx(h);
+    assert(res.messages.size() == 1);
+    const auto& hello = std::get<malgrind::host::Hello>(res.messages[0]);
+    assert(hello.arch == malgrind::Arch::ArmV6M);
+    assert(hello.cpu_hz == 125'000'000);
+    assert(hello.state == 1 && hello.rate_hz == 500);
+
+    assert(res.frames.size() == 1);
+    assert(res.frames[0].arch == malgrind::Arch::ArmV6M);
+    assert(res.frames[0].cpu_hz == 125'000'000);
+    assert(res.frames[0].rate_hz == 500);
+    assert(res.frames[0].samples == 1);
+}
+
+void test_bresenham_decimation() {
+    MockHarness h;
+    const CortexMConfig cfg{
+        .target_name = "rp2040",
+        .cpu_hz = 125'000'000,
+        .rate_hz = 250,
+        .start_sampling = true,
+        .num_cores = 2,
+        .has_dwt_cyccnt = false,
+        .ctx = &h,
+        .write_bytes = mock_write,
+        .read_bytes = mock_read,
+        .cycle_counter = mock_cycles,
+        .millis = mock_millis,
+        .on_state_change = nullptr,
+        .arch = malgrind::Arch::ArmV6M,
+        .tick_hz = 1000,
+    };
+    assert(malgrind_cortexm_init(cfg));
+
+    const ExceptionFrame f0 = make_frame(0x10001001u, 0x10002001u);
+    const ExceptionFrame f1 = make_frame(0x10003001u, 0x10004001u);
+    for (int i = 0; i < 1000; ++i) {
+        malgrind_cortexm_sample_isr(0, &f0);
+        malgrind_cortexm_sample_isr(1, &f1);
+    }
+
+    h.now_ms = 250;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(h);
+        assert(res.frames.size() == 2);
+        assert(res.frames[0].core == 0 && res.frames[0].samples == 250);
+        assert(res.frames[1].core == 1 && res.frames[1].samples == 250);
+    }
+
+    // Reconfigure rate_hz = 333 via START command -> exactly 333 samples per 1000 ticks.
+    h.push_rx(malgrind::host::encode_command(malgrind::Command{malgrind::kCmdStart, 333, malgrind::kCapSamples}));
+    malgrind_cortexm_poll();
+    h.tx.clear();
+
+    for (int i = 0; i < 1000; ++i) {
+        malgrind_cortexm_sample_isr(0, &f0);
+    }
+    h.now_ms = 500;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(h);
+        assert(res.frames.size() == 2);
+        assert(res.frames[0].core == 0 && res.frames[0].samples == 333);
+        assert(res.frames[1].core == 1 && res.frames[1].samples == 0);
+    }
+
+    // rate_hz >= tick_hz records every tick without dropping.
+    h.push_rx(malgrind::host::encode_command(malgrind::Command{malgrind::kCmdStart, 1000, malgrind::kCapSamples}));
+    malgrind_cortexm_poll();
+    h.tx.clear();
+
+    for (int i = 0; i < 100; ++i) {
+        malgrind_cortexm_sample_isr(0, &f0);
+    }
+    h.now_ms = 750;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(h);
+        assert(res.frames.size() == 2);
+        assert(res.frames[0].samples == 100);
+    }
+}
+
+struct ExtendedHarness : MockHarness {
+    int settle_calls = 0;
+    int scan_calls = 0;
+    std::uint32_t heap_free = 12'345;
+};
+
+std::size_t mock_heap_stats(void* ctx, malgrind::HeapRegion* out, std::size_t max_n) {
+    if (max_n == 0u) return 0u;
+    auto* h = static_cast<ExtendedHarness*>(ctx);
+    out[0] = malgrind::HeapRegion{
+        .region = malgrind::kHeapInternal,
+        .total = 65'536,
+        .free = h->heap_free,
+        .min_free = 10'000,
+        .largest = h->heap_free,
+    };
+    return 1u;
+}
+
+void mock_settle(void* ctx) {
+    ++static_cast<ExtendedHarness*>(ctx)->settle_calls;
+}
+
+void mock_on_scan(void* ctx) {
+    ++static_cast<ExtendedHarness*>(ctx)->scan_calls;
+}
+
+void test_heap_stats_analyses_mask_settle_and_scan() {
+    ExtendedHarness h;
+    const CortexMConfig cfg{
+        .target_name = "stm32f4",
+        .cpu_hz = 100'000'000,
+        .rate_hz = 1000,
+        .start_sampling = false,
+        .num_cores = 1,
+        .has_dwt_cyccnt = true,
+        .ctx = &h,
+        .write_bytes = mock_write,
+        .read_bytes = mock_read,
+        .cycle_counter = mock_cycles,
+        .millis = mock_millis,
+        .on_state_change = mock_on_state_change,
+        .arch = malgrind::Arch::ArmV7M,
+        .tick_hz = 1000,
+        .heap_stats = mock_heap_stats,
+        .settle = mock_settle,
+        .on_scan = mock_on_scan,
+    };
+    assert(malgrind_cortexm_init(cfg));
+
+    // Initial sleeping HELLO advertises samples + heap caps.
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(h);
+        assert(res.messages.size() == 1);
+        const auto& hello = std::get<malgrind::host::Hello>(res.messages[0]);
+        assert(hello.caps == (malgrind::kCapSamples | malgrind::kCapHeap));
+        assert(hello.state == 0 && hello.analyses == 0);
+    }
+
+    // START with extra unsupported analyses bits -> masked down to supported caps.
+    h.push_rx(malgrind::host::encode_command(malgrind::Command{
+        malgrind::kCmdStart, 1000,
+        malgrind::kCapSamples | malgrind::kCapHeap | malgrind::kCapTasks | malgrind::kCapAllocs}));
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(h);
+        assert(res.messages.size() == 1);
+        const auto& hello = std::get<malgrind::host::Hello>(res.messages[0]);
+        assert(hello.state == 1);
+        assert(hello.analyses == (malgrind::kCapSamples | malgrind::kCapHeap));
+    }
+
+    const ExceptionFrame f = make_frame(0x08001001u, 0x08002001u);
+    malgrind_cortexm_sample_isr(0, &f);
+    h.now_ms = 250;
+    malgrind_cortexm_poll();
+    assert(h.settle_calls == 1);
+    {
+        const auto res = drain_tx(h);
+        assert(res.frames.size() == 1 && res.frames[0].samples == 1);
+        assert(res.messages.empty());
+    }
+
+    // At 1000 ms, periodic HeapStats frame is emitted.
+    h.now_ms = 1000;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(h);
+        assert(res.messages.size() == 1);
+        const auto& heap = std::get<malgrind::host::HeapStats>(res.messages[0]);
+        assert(heap.t_ms == 1000 && heap.regions.size() == 1);
+        assert(heap.regions[0].total == 65'536 && heap.regions[0].free == 12'345);
+    }
+
+    // START with heap-only analysis disables sample recording & flushing while keeping heap telemetry.
+    h.settle_calls = 0;
+    h.push_rx(malgrind::host::encode_command(malgrind::Command{malgrind::kCmdStart, 1000, malgrind::kCapHeap}));
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(h);
+        assert(res.messages.size() == 1);
+        assert(std::get<malgrind::host::Hello>(res.messages[0]).analyses == malgrind::kCapHeap);
+    }
+
+    malgrind_cortexm_sample_isr(0, &f);
+    h.now_ms = 1250;
+    malgrind_cortexm_poll();
+    assert(h.settle_calls == 0);
+    assert(h.tx.empty());
+
+    h.now_ms = 2000;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(h);
+        assert(res.frames.empty());
+        assert(res.messages.size() == 1);
+        assert(std::holds_alternative<malgrind::host::HeapStats>(res.messages[0]));
+    }
+
+    // kCmdScan invokes on_scan callback.
+    assert(h.scan_calls == 0);
+    h.push_rx(malgrind::host::encode_command(malgrind::Command{malgrind::kCmdScan, 0, 0}));
+    malgrind_cortexm_poll();
+    assert(h.scan_calls == 1);
+}
+
 } // namespace
 
 int main() {
@@ -493,5 +739,8 @@ int main() {
     test_cycle_accounting_dwt_and_1us_timer();
     test_sleeping_boot_commands_and_stop();
     test_active_boot_dual_core_and_millis_wraparound();
+    test_armv6m_and_set_cpu_hz_preserves_state();
+    test_bresenham_decimation();
+    test_heap_stats_analyses_mask_settle_and_scan();
     std::puts("cortexm ok");
 }

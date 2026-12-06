@@ -253,6 +253,7 @@ public:
     Profiler(TargetInfo info, std::uint16_t rate_hz) noexcept : info_(info), rate_hz_(rate_hz) {}
 
     [[nodiscard]] const TargetInfo& info() const noexcept { return info_; }
+    void set_cpu_hz(std::uint32_t cpu_hz) noexcept { info_.cpu_hz = cpu_hz; }
     void set_rate(std::uint16_t rate_hz) noexcept { rate_hz_.store(rate_hz, std::memory_order_relaxed); }
     [[nodiscard]] std::uint16_t rate_hz() const noexcept { return rate_hz_.load(std::memory_order_relaxed); }
 
