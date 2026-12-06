@@ -3,7 +3,7 @@
 *valgrind for microcontrollers.* A desktop app that profiles the firmware running on your board **live**: a flamegraph,
 a function table with per-function time series, heap memory and FreeRTOS task views, opt-in memory-error & leak checks,
 run comparison, export, and a history of runs you can reopen, rewind, annotate, and rename. Today it supports the
-**ESP32** (ESP-IDF), with host/agent support implemented for **STM32**, **RP2040**, and **OpenOCD debug probes (no flashing)**, on **Linux** (`.deb`), with **macOS** (`.dmg`) and **Windows** (`.exe` NSIS) support written and configured in CI (`ci.yml` builds and tests all three; macOS, Windows, STM32/RP2040, and OpenOCD hardware testing still await physical machines).
+**ESP32** (ESP-IDF), with host/agent support implemented for **STM32**, **RP2040**, and **OpenOCD debug probes (no flashing)**, on **Linux** (`.deb`), with **macOS** (`.dmg`) and **Windows** (`.exe` NSIS) support written and configured in CI (`ci.yml` builds and tests all three; the app has been run on a physical Mac; Windows, STM32/RP2040, and OpenOCD hardware testing still await physical machines).
 
 ![live flamegraph of the ESP32 demo](docs/app-flamegraph.png)
 
@@ -35,7 +35,7 @@ Download from the repository's **Releases** page:
   while `.github/workflows/release.yml` packages `.deb`.)
 - **macOS:** `malgrind_<version>_aarch64.dmg` (Apple silicon, macOS 13.3 or newer). It is only ad-hoc signed, not notarized, so
   macOS will warn on the first start: allow it in System Settings, Privacy & Security ("Open Anyway"), or run
-  `xattr -dr com.apple.quarantine /Applications/malgrind.app`. **Built and tested in CI; packaging and hardware testing on a Mac are pending.**
+  `xattr -dr com.apple.quarantine /Applications/malgrind.app`. **Built and tested in CI and run on a physical Mac.**
 - **Windows:** `malgrind_<version>_x64-setup.exe` (Windows 10 1809+ or Windows 11, x86-64 NSIS installer). Configured with
   Tauri's WebView2 `downloadBootstrapper` (downloads the WebView2 Runtime if missing) and installs both `malgrind` and
   `malgrind-cli.exe` (silent install supported with `/S /D=<dir>`). **Built and tested in CI; packaging and hardware testing on Windows are pending.**
@@ -204,7 +204,7 @@ Also `--name`, `--no-open`, `--folded FILE` (folded stacks for `flamegraph.pl` /
 | Platform | Automated Build & Tests | Packaging & Smoke Test | Manual App + Hardware Verification | Notes |
 |---|---|---|---|---|
 | **Linux** (`x86_64`, Ubuntu 24.04+) | **Verified locally** (`30/30` CTest suites, `tsc --noEmit`, `24/24` script tests, portability / C++-share checks pass; Vitest & `svelte-check` run in CI on Node 22) | **Configured** (`.deb` in `release.yml`, `targets: "all"` in `tauri.conf.json`) | **Partial** (0.4.0 baseline verified on ESP32-D0WD-V3; scenarios & checklists in `docs/test-scenarios.md` and `docs/hw-checklists/stm32-rp2040.md` await lab runs) | Tested locally and in CI (`ubuntu-24.04`). |
-| **macOS** (`aarch64`, macOS 13.3+) | **Configured in CI** (`macos-latest` in `.github/workflows/ci.yml`) | **Configured in CI** (`.dmg` in `release.yml`, `minos 13.3`, ad-hoc signed, CLI + `agent-src` smoke checks) | **Not yet run on physical Mac** | IOKit nearest `IOUSBHostDevice` lookup (`ports_macos.cpp`), non-blocking `flock`/`TIOCEXCL`/`IOSSIOSPEED`, Homebrew Python discovery, and DMG flows await real Mac verification (`docs/test-scenarios.md`). |
+| **macOS** (`aarch64`, macOS 13.3+) | **Configured in CI** (`macos-latest` in `.github/workflows/ci.yml`) | **Configured in CI** (`.dmg` in `release.yml`, `minos 13.3`, ad-hoc signed, CLI + `agent-src` smoke checks) | **Run on a physical Mac** | IOKit nearest `IOUSBHostDevice` lookup (`ports_macos.cpp`), non-blocking `flock`/`TIOCEXCL`/`IOSSIOSPEED`, Homebrew Python discovery, and DMG flows; remaining scenarios are listed in `docs/test-scenarios.md`. |
 | **Windows** (`x86_64`, Windows 10 1809+ / 11) | **Configured in CI** (`windows-latest` in `.github/workflows/ci.yml`, `/MT` static CRT) | **Configured in CI** (`.exe` NSIS + WebView2 `downloadBootstrapper` in `release.yml`, DLL & CLI smoke checks) | **Not yet run on physical Windows** | Overlapped serial I/O, `COM10+`, `&MI_` USB composition, Job Object child cleanup, and non-ASCII profile fallback (`C:\.malgrind\projects`) await real Windows runs (`docs/test-scenarios.md`). |
 
 ### MCU Families & Modes
@@ -363,3 +363,7 @@ Measured C++ share: **`74.1% (17639 / 23816 lines)`** (from `node scripts/cpp-sh
 Prior art studied: [esp32-semihosting-profiler](https://github.com/open-pe/esp32-semihosting-profiler),
 [Zephyr perf](https://docs.zephyrproject.org/latest/services/profiling/perf.html),
 [orbuculum](https://github.com/orbcode/orbuculum).
+
+## License
+
+[MIT](LICENSE)
