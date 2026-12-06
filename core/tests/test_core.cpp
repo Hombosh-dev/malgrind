@@ -4,6 +4,7 @@
 #include "malgrind/leakscan.hpp"
 #include "malgrind/profiler.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -255,6 +256,34 @@ int main() {
         assert(encode_leaks(buf.data(), buf.size(), part, nullptr, 0) == 12 + 21);
     }
 
+    // SCAN_META
+    {
+        ScanMeta meta{};
+        meta.seq = 42;
+        meta.scan_us = 1850;
+        meta.regions_mask = (1u << kScanRegionInternal) | (1u << kScanRegionExternal);
+        meta.lost_untruncated = 1500;
+        meta.n_ranges = 2;
+        meta.ranges[0] = {kScanRegionInternal, 0x3ffb0000u, 0x3ffc0000u};
+        meta.ranges[1] = {kScanRegionExternal, 0x3c000000u, 0x3c400000u};
+
+        const std::size_t expected = 12 + 12 + 2 * 9;
+        const auto out = verify_bounds(expected, [&](std::uint8_t* dst, std::size_t cap) {
+            return encode_scan_meta(dst, cap, meta);
+        });
+        check_frame_envelope(out, kKindScanMeta);
+        const std::uint8_t* pl = &out[8];
+        assert(rd(pl + 0, 4) == 42 && rd(pl + 4, 4) == 1850 && pl[8] == meta.regions_mask);
+        assert(rd(pl + 9, 2) == 1500 && pl[11] == 2);
+        assert(pl[12] == kScanRegionInternal && rd(pl + 13, 4) == 0x3ffb0000u && rd(pl + 17, 4) == 0x3ffc0000u);
+        assert(pl[21] == kScanRegionExternal && rd(pl + 22, 4) == 0x3c000000u && rd(pl + 26, 4) == 0x3c400000u);
+
+        std::array<std::uint8_t, 64> buf{};
+        ScanMeta bad = meta;
+        bad.n_ranges = 5;
+        assert(encode_scan_meta(buf.data(), buf.size(), bad) == 0);
+    }
+
     // LEAK SCAN on real memory: eight 8-word blocks are slices of one arena, `roots` are the globals.
     {
         constexpr std::size_t kWords = 8, kBlocks = 8;
@@ -271,7 +300,7 @@ int main() {
         arena[6 * kWords] = at(6);     // 6: lost, points at itself
 
         ScanBlock blocks[kBlocks];
-        std::uint16_t work[kBlocks];
+        std::uint32_t work[kBlocks];
         for (std::size_t i = 0; i < kBlocks; ++i) blocks[i] = {.addr = at(i), .size = kWords * sizeof(std::uintptr_t)};
         const ScanRange range{reinterpret_cast<std::uintptr_t>(roots), reinterpret_cast<std::uintptr_t>(roots + 2)};
         leak_scan(blocks, kBlocks, &range, 1, work);
@@ -306,10 +335,74 @@ int main() {
                      .scan_from = reinterpret_cast<std::uintptr_t>(&arena[4])}; // only the second half is live
         blocks[1] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[8]), .size = 4 * sizeof(std::uintptr_t)};
         blocks[2] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[12]), .size = 4 * sizeof(std::uintptr_t)};
-        std::uint16_t work[3];
+        std::uint32_t work[3];
         const ScanRange range{reinterpret_cast<std::uintptr_t>(roots), reinterpret_cast<std::uintptr_t>(roots + 1)};
         leak_scan(blocks, 3, &range, 1, work);
         assert(blocks[0].state == kLeakReachable && blocks[2].state == kLeakReachable && blocks[1].state == kLeakDefinite);
+    }
+
+    // 2 disjoint bands, 1-byte block, huge block (saturates granule filter), and on_chunk callback cadence
+    {
+        std::vector<std::uint8_t> band_a(4096, 0);
+        std::vector<std::uint8_t> gap(4 * 1024 * 1024, 0);
+        std::vector<std::uint8_t> band_b(65536, 0); // > 2048 * 16 B -> saturates granule filter
+        (void)gap[0];
+
+        const std::uintptr_t a0 = reinterpret_cast<std::uintptr_t>(band_a.data() + 64);
+        const std::uintptr_t a1 = reinterpret_cast<std::uintptr_t>(band_a.data() + 256); // 1-byte block
+        const std::uintptr_t b0 = reinterpret_cast<std::uintptr_t>(band_b.data() + 64);  // huge block (40 KiB)
+        const std::uintptr_t b1 = reinterpret_cast<std::uintptr_t>(band_b.data() + 48000);
+
+        std::uintptr_t roots[2]{a0, b0 + 32768}; // start ptr to a0, deep interior ptr into huge block b0
+        *reinterpret_cast<std::uintptr_t*>(a0) = a1; // a0 -> 1-byte block a1
+        *reinterpret_cast<std::uintptr_t*>(b1) = b1; // b1 self-cycle -> definite leak
+
+        std::vector<ScanBlock> blocks = {
+            {.addr = a0, .size = 64},
+            {.addr = a1, .size = 1},
+            {.addr = b0, .size = 40960},
+            {.addr = b1, .size = 64},
+        };
+        std::sort(blocks.begin(), blocks.end(), [](const ScanBlock& x, const ScanBlock& y) { return x.addr < y.addr; });
+        std::vector<std::uint32_t> work(blocks.size());
+
+        std::size_t chunks = 0;
+        ScanOptions opts{};
+        opts.chunk_words = 128;
+        opts.chunk_ctx = &chunks;
+        opts.on_chunk = [](void* ctx) { ++*static_cast<std::size_t*>(ctx); };
+
+        const ScanRange r{reinterpret_cast<std::uintptr_t>(roots), reinterpret_cast<std::uintptr_t>(roots + 2)};
+        leak_scan(blocks.data(), blocks.size(), &r, 1, work.data(), opts);
+
+        auto find_state = [&](std::uintptr_t addr) -> ScanBlock {
+            for (const auto& blk : blocks)
+                if (blk.addr == addr) return blk;
+            assert(false);
+            return {};
+        };
+        assert(find_state(a0).state == kLeakReachable);
+        assert(find_state(a1).state == kLeakReachable);
+        assert(find_state(b0).state == kLeakPossible && find_state(b0).min_ref == b0 + 32768);
+        assert(find_state(b1).state == kLeakDefinite);
+        assert(chunks >= (40960 / sizeof(std::uintptr_t)) / 128);
+    }
+
+    // 32-bit worklist supports > 65,535 blocks without truncation
+    {
+        constexpr std::size_t kMany = 66000;
+        std::vector<std::uintptr_t> arena(kMany, 0);
+        std::vector<ScanBlock> blocks(kMany);
+        for (std::size_t i = 0; i < kMany; ++i) {
+            blocks[i] = {.addr = reinterpret_cast<std::uintptr_t>(&arena[i]), .size = sizeof(std::uintptr_t)};
+            if (i + 1 < kMany) arena[i] = reinterpret_cast<std::uintptr_t>(&arena[i + 1]);
+        }
+        std::uintptr_t root = blocks[0].addr;
+        const ScanRange r{reinterpret_cast<std::uintptr_t>(&root), reinterpret_cast<std::uintptr_t>(&root + 1)};
+        std::vector<std::uint32_t> work(kMany);
+        leak_scan(blocks.data(), kMany, &r, 1, work.data());
+        assert(blocks[0].state == kLeakReachable);
+        assert(blocks[kMany - 1].state == kLeakReachable);
     }
 
     // CommandParser: framing, chunking, resync on false/overlapping MLC1, bad header/CRC, back-to-back

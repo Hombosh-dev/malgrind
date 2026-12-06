@@ -87,6 +87,7 @@ inline constexpr std::uint8_t kKindTasks = 3;
 inline constexpr std::uint8_t kKindAllocs = 4;
 inline constexpr std::uint8_t kKindError = 5;
 inline constexpr std::uint8_t kKindLeaks = 6;
+inline constexpr std::uint8_t kKindScanMeta = 7;
 inline constexpr std::uint8_t kKindCommand = 16;
 
 inline constexpr std::uint32_t kCapSamples = 1u << 0;
@@ -99,6 +100,11 @@ inline constexpr std::uint8_t kHeapInternal = 0;
 inline constexpr std::uint8_t kHeapExternal = 1;
 inline constexpr std::uint8_t kHeapIram = 2;
 inline constexpr std::uint8_t kHeapTotal = 255;
+
+inline constexpr std::uint8_t kScanRegionUnknown = 0;
+inline constexpr std::uint8_t kScanRegionInternal = 1;
+inline constexpr std::uint8_t kScanRegionExternal = 2;
+inline constexpr std::uint8_t kScanRegionIram = 3;
 
 inline constexpr std::uint8_t kErrHeapCorrupt = 1;
 inline constexpr std::uint8_t kErrStackOverflow = 2;
@@ -173,6 +179,21 @@ struct LeakPart {
     std::uint32_t lost_total{};      // entries in the whole scan
 };
 
+struct ScanMetaRange {
+    std::uint8_t region{}; // kScanRegion*
+    std::uint32_t begin{};
+    std::uint32_t end{};
+};
+
+struct ScanMeta {
+    std::uint32_t seq{};
+    std::uint32_t scan_us{};
+    std::uint8_t regions_mask{};
+    std::uint16_t lost_untruncated{};
+    std::uint8_t n_ranges{};
+    ScanMetaRange ranges[4]{};
+};
+
 struct ErrorEvent {
     std::uint16_t seq{};
     std::uint32_t t_ms{};
@@ -194,6 +215,7 @@ std::size_t encode_allocs(std::uint8_t* dst, std::size_t cap, std::uint16_t seq,
                           const AllocEvent* events, std::size_t n) noexcept;
 std::size_t encode_leaks(std::uint8_t* dst, std::size_t cap, const LeakPart& part, const LeakEntry* entries,
                           std::size_t n) noexcept;
+std::size_t encode_scan_meta(std::uint8_t* dst, std::size_t cap, const ScanMeta& meta) noexcept;
 std::size_t encode_error(std::uint8_t* dst, std::size_t cap, const ErrorEvent& err) noexcept;
 
 struct Entry {

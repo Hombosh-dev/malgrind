@@ -2,10 +2,15 @@
 
 #include "malgrind/command.hpp"
 #include "malgrind/profiler.hpp"
+#ifdef MALGRIND_MEMCHECK
+#include "malgrind/events.hpp"
+#include "malgrind/leakscan.hpp"
+#endif
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 
 namespace {
@@ -39,6 +44,280 @@ std::uint32_t g_last_hello_ms = 0;
 std::uint32_t g_last_heap_ms = 0;
 bool g_initial_hello_sent = false;
 
+#ifdef MALGRIND_MEMCHECK
+#ifndef MALGRIND_MAX_BLOCKS
+#define MALGRIND_MAX_BLOCKS 256
+#endif
+
+constexpr std::uint32_t kScanMs = 5000;
+constexpr std::size_t kMaxBlocks = MALGRIND_MAX_BLOCKS;
+constexpr std::size_t kBlockTableCap = kMaxBlocks * 2u;
+constexpr std::size_t kMcAllocBatch = 16u;
+constexpr std::size_t kMcLeakBatch = 16u;
+constexpr std::size_t kMcMaxRoots = 16u;
+constexpr std::size_t kMcMaxLost = 1024u;
+constexpr std::size_t kMcAllocFrameBytes = 12u + 4u + kMcAllocBatch * (14u + 4u * malgrind::kMaxDepth);
+constexpr std::size_t kMcTxBytes = kMcAllocFrameBytes > 512u ? kMcAllocFrameBytes : 512u;
+
+static_assert(kMaxBlocks >= 16u && (kMaxBlocks & (kMaxBlocks - 1u)) == 0u,
+              "MALGRIND_MAX_BLOCKS must be a power of two >= 16");
+
+struct BlockSlot {
+    std::uintptr_t addr = 0;
+    std::uint32_t size = 0;
+    std::uint32_t ret_pc = 0;
+    std::uint8_t state = 0; // 0 = empty, 1 = occupied, 2 = tombstone
+};
+
+struct MemcheckState {
+    malgrind::EventQueue<64, 8> events;
+    BlockSlot table[kBlockTableCap]{};
+    std::size_t live_count = 0;
+    malgrind::ScanBlock scan_blocks[kMaxBlocks]{};
+    std::uint32_t scan_work[kMaxBlocks]{};
+    malgrind::AllocEvent flush_allocs[kMcAllocBatch]{};
+    malgrind::ErrorEvent flush_errors[8]{};
+    malgrind::LeakEntry leak_part[kMcLeakBatch]{};
+    std::uint8_t tx_buf[kMcTxBytes]{};
+
+    void clear() noexcept {
+        events.clear();
+        for (BlockSlot& s : table) s = BlockSlot{};
+        live_count = 0;
+    }
+
+    static std::size_t hash_addr(std::uintptr_t addr) noexcept {
+        return static_cast<std::size_t>(((addr >> 3u) * 2654435761u) & (kBlockTableCap - 1u));
+    }
+
+    void track_alloc(std::uintptr_t addr, std::uint32_t size, std::uint32_t ret_pc) noexcept {
+        std::size_t idx = hash_addr(addr);
+        std::size_t first_tomb = kBlockTableCap;
+        for (std::size_t probe = 0; probe < kBlockTableCap; ++probe) {
+            BlockSlot& s = table[idx];
+            if (s.state == 0u) {
+                if (live_count >= kMaxBlocks) return;
+                const std::size_t dst = first_tomb < kBlockTableCap ? first_tomb : idx;
+                table[dst] = BlockSlot{addr, size, ret_pc, 1u};
+                ++live_count;
+                return;
+            }
+            if (s.state == 1u && s.addr == addr) {
+                s.size = size;
+                s.ret_pc = ret_pc;
+                return;
+            }
+            if (s.state == 2u && first_tomb == kBlockTableCap) {
+                first_tomb = idx;
+            }
+            idx = (idx + 1u) & (kBlockTableCap - 1u);
+        }
+        if (first_tomb < kBlockTableCap && live_count < kMaxBlocks) {
+            table[first_tomb] = BlockSlot{addr, size, ret_pc, 1u};
+            ++live_count;
+        }
+    }
+
+    void track_free(std::uintptr_t addr) noexcept {
+        std::size_t idx = hash_addr(addr);
+        for (std::size_t probe = 0; probe < kBlockTableCap; ++probe) {
+            BlockSlot& s = table[idx];
+            if (s.state == 0u) return;
+            if (s.state == 1u && s.addr == addr) {
+                s.state = 2u;
+                s.addr = 0;
+                if (live_count > 0u) --live_count;
+                return;
+            }
+            idx = (idx + 1u) & (kBlockTableCap - 1u);
+        }
+    }
+};
+
+MemcheckState g_mc{};
+std::uint16_t g_alloc_seq = 0;
+std::uint16_t g_error_seq = 0;
+std::uint16_t g_scan_seq = 0;
+std::uint32_t g_sampling_start_ms = 0;
+std::uint32_t g_last_scan_ms = 0;
+std::atomic<bool> g_scan_pending{false};
+
+inline std::uint32_t mc_lock() noexcept {
+    return g_cfg.lock != nullptr ? g_cfg.lock(g_cfg.ctx) : 0u;
+}
+
+inline void mc_unlock(std::uint32_t tok) noexcept {
+    if (g_cfg.unlock != nullptr) g_cfg.unlock(g_cfg.ctx, tok);
+}
+
+inline std::uint32_t mc_elapsed_ms() noexcept {
+    const std::uint32_t now = g_cfg.millis != nullptr ? g_cfg.millis(g_cfg.ctx) : 0u;
+    return static_cast<std::uint32_t>(now - g_sampling_start_ms);
+}
+
+void sort_scan_blocks(malgrind::ScanBlock* arr, std::size_t n) noexcept {
+    // Shellsort (Knuth gaps): freestanding, O(1) stack, fast for <= 1024 blocks.
+    std::size_t gap = 1;
+    while (gap < n / 3u) gap = gap * 3u + 1u;
+    while (gap >= 1u) {
+        for (std::size_t i = gap; i < n; ++i) {
+            const malgrind::ScanBlock tmp = arr[i];
+            std::size_t j = i;
+            while (j >= gap && arr[j - gap].addr > tmp.addr) {
+                arr[j] = arr[j - gap];
+                j -= gap;
+            }
+            arr[j] = tmp;
+        }
+        gap /= 3u;
+    }
+}
+
+void flush_memcheck(std::uint32_t t_ms, std::uint32_t analyses) noexcept {
+    if (g_cfg.write_bytes == nullptr) return;
+    for (std::size_t b = 0; b < 4u; ++b) {
+        const std::uint32_t tok = mc_lock();
+        const std::size_t n = g_mc.events.pop_allocs(g_mc.flush_allocs, kMcAllocBatch);
+        mc_unlock(tok);
+        if (n == 0u) break;
+        if ((analyses & malgrind::kCapAllocs) != 0u) {
+            const std::size_t bytes =
+                malgrind::encode_allocs(g_mc.tx_buf, sizeof(g_mc.tx_buf), g_alloc_seq++, g_mc.flush_allocs, n);
+            if (bytes > 0u) g_cfg.write_bytes(g_cfg.ctx, g_mc.tx_buf, bytes);
+        }
+        if (n < kMcAllocBatch) break;
+    }
+
+    std::size_t n_err = 0;
+    std::uint32_t dropped = 0;
+    {
+        const std::uint32_t tok = mc_lock();
+        while (n_err < 8u && g_mc.events.pop_error(g_mc.flush_errors[n_err])) ++n_err;
+        dropped = g_mc.events.take_dropped();
+        mc_unlock(tok);
+    }
+    if ((analyses & malgrind::kCapErrors) != 0u) {
+        for (std::size_t i = 0; i < n_err; ++i) {
+            g_mc.flush_errors[i].seq = g_error_seq++;
+            const std::size_t bytes = malgrind::encode_error(g_mc.tx_buf, sizeof(g_mc.tx_buf), g_mc.flush_errors[i]);
+            if (bytes > 0u) g_cfg.write_bytes(g_cfg.ctx, g_mc.tx_buf, bytes);
+        }
+    }
+    if (dropped > 0u) {
+        malgrind::ErrorEvent ev{};
+        ev.seq = g_error_seq++;
+        ev.t_ms = t_ms;
+        ev.code = malgrind::kErrEventsDropped;
+        ev.arg = dropped;
+        std::memcpy(ev.name, "events", 6);
+        const std::size_t bytes = malgrind::encode_error(g_mc.tx_buf, sizeof(g_mc.tx_buf), ev);
+        if (bytes > 0u) g_cfg.write_bytes(g_cfg.ctx, g_mc.tx_buf, bytes);
+    }
+}
+
+void run_cortexm_leak_scan(std::uint32_t t_ms) noexcept {
+    if (g_cfg.write_bytes == nullptr || g_cfg.collect_roots == nullptr) return;
+    if (g_cfg.in_isr != nullptr && g_cfg.in_isr(g_cfg.ctx)) return;
+
+    const std::uint32_t t0_us = g_cfg.time_us != nullptr ? g_cfg.time_us(g_cfg.ctx) : 0u;
+
+    std::size_t n = 0;
+    {
+        const std::uint32_t tok = mc_lock();
+        for (std::size_t i = 0; i < kBlockTableCap && n < kMaxBlocks; ++i) {
+            if (g_mc.table[i].state == 1u) {
+                g_mc.scan_blocks[n++] = malgrind::ScanBlock{.addr = g_mc.table[i].addr, .size = g_mc.table[i].size};
+            }
+        }
+        mc_unlock(tok);
+    }
+
+    if (n > 1u) sort_scan_blocks(g_mc.scan_blocks, n);
+
+    malgrind::ScanRange raw_roots[kMcMaxRoots]{};
+    const std::size_t n_raw = g_cfg.collect_roots(g_cfg.ctx, raw_roots, kMcMaxRoots);
+    const std::size_t n_clamped = n_raw <= kMcMaxRoots ? n_raw : kMcMaxRoots;
+
+    // Exclude our own static memcheck storage so nothing in g_mc keeps blocks reachable.
+    const std::uintptr_t mc_begin = reinterpret_cast<std::uintptr_t>(&g_mc);
+    const std::uintptr_t mc_end = mc_begin + sizeof(g_mc);
+    malgrind::ScanRange roots[kMcMaxRoots + 1u]{};
+    std::size_t nroots = 0;
+    for (std::size_t i = 0; i < n_clamped && nroots < kMcMaxRoots + 1u; ++i) {
+        const auto& r = raw_roots[i];
+        if (r.end <= r.begin) continue;
+        if (mc_end <= r.begin || mc_begin >= r.end) {
+            roots[nroots++] = r;
+        } else {
+            if (mc_begin > r.begin && nroots < kMcMaxRoots + 1u) roots[nroots++] = {r.begin, mc_begin};
+            if (mc_end < r.end && nroots < kMcMaxRoots + 1u) roots[nroots++] = {mc_end, r.end};
+        }
+    }
+
+    malgrind::leak_scan(g_mc.scan_blocks, n, roots, nroots, g_mc.scan_work);
+
+    const std::uint32_t t1_us = g_cfg.time_us != nullptr ? g_cfg.time_us(g_cfg.ctx) : 0u;
+    const std::uint32_t scan_us = g_cfg.time_us != nullptr ? static_cast<std::uint32_t>(t1_us - t0_us) : 0u;
+
+    std::uint32_t reachable_bytes = 0;
+    std::uint32_t lost = 0;
+    std::uint32_t lost_untruncated = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (g_mc.scan_blocks[i].state == malgrind::kLeakReachable) {
+            reachable_bytes += static_cast<std::uint32_t>(g_mc.scan_blocks[i].size);
+        } else {
+            ++lost_untruncated;
+            if (lost < kMcMaxLost) ++lost;
+        }
+    }
+
+    const std::uint16_t seq = g_scan_seq++;
+    std::size_t next = 0, sent = 0;
+    do {
+        std::size_t cnt = 0;
+        for (; next < n && cnt < kMcLeakBatch && sent + cnt < lost; ++next) {
+            if (g_mc.scan_blocks[next].state == malgrind::kLeakReachable) continue;
+            g_mc.leak_part[cnt++] = malgrind::LeakEntry{
+                .addr = static_cast<std::uint32_t>(g_mc.scan_blocks[next].addr),
+                .size = static_cast<std::uint32_t>(g_mc.scan_blocks[next].size),
+                .min_ref = static_cast<std::uint32_t>(g_mc.scan_blocks[next].min_ref),
+                .cls = g_mc.scan_blocks[next].state,
+            };
+        }
+        sent += cnt;
+        const malgrind::LeakPart part{
+            .seq = seq,
+            .t_ms = t_ms,
+            .last = sent >= lost,
+            .blocks = static_cast<std::uint32_t>(n),
+            .reachable_bytes = reachable_bytes,
+            .lost_total = lost,
+        };
+        const std::size_t bytes = malgrind::encode_leaks(g_mc.tx_buf, sizeof(g_mc.tx_buf), part, g_mc.leak_part, cnt);
+        if (bytes > 0u) g_cfg.write_bytes(g_cfg.ctx, g_mc.tx_buf, bytes);
+    } while (sent < lost);
+
+    malgrind::ScanMeta meta{};
+    meta.seq = seq;
+    meta.scan_us = scan_us;
+    meta.lost_untruncated = lost_untruncated > 0xFFFFu ? 0xFFFFu : static_cast<std::uint16_t>(lost_untruncated);
+    if (n > 0u) {
+        const std::uintptr_t min_a = g_mc.scan_blocks[0].addr;
+        const std::uintptr_t last_sz = g_mc.scan_blocks[n - 1u].size ? g_mc.scan_blocks[n - 1u].size : 1u;
+        const std::uintptr_t max_a = g_mc.scan_blocks[n - 1u].addr + last_sz;
+        meta.regions_mask = static_cast<std::uint8_t>(1u << malgrind::kScanRegionInternal);
+        meta.n_ranges = 1u;
+        meta.ranges[0] = malgrind::ScanMetaRange{
+            .region = malgrind::kScanRegionInternal,
+            .begin = static_cast<std::uint32_t>(min_a),
+            .end = static_cast<std::uint32_t>(max_a),
+        };
+    }
+    const std::size_t meta_bytes = malgrind::encode_scan_meta(g_mc.tx_buf, sizeof(g_mc.tx_buf), meta);
+    if (meta_bytes > 0u) g_cfg.write_bytes(g_cfg.ctx, g_mc.tx_buf, meta_bytes);
+}
+#endif
+
 constexpr std::uint16_t clamp_rate(std::uint16_t rate_hz) noexcept {
     if (rate_hz < kMinRateHz) return kMinRateHz;
     if (rate_hz > kMaxRateHz) return kMaxRateHz;
@@ -50,6 +329,9 @@ inline std::uint32_t supported_caps() noexcept {
     if (g_cfg.heap_stats != nullptr) {
         caps |= malgrind::kCapHeap;
     }
+#ifdef MALGRIND_MEMCHECK
+    caps |= malgrind::kCapAllocs | malgrind::kCapErrors;
+#endif
     return caps;
 }
 
@@ -157,6 +439,16 @@ void handle_command(const malgrind::Command& cmd) noexcept {
             const std::uint32_t now_ms = g_cfg.millis(g_cfg.ctx);
             g_last_flush_ms = now_ms;
             g_last_heap_ms = now_ms;
+#ifdef MALGRIND_MEMCHECK
+            {
+                const std::uint32_t tok = mc_lock();
+                g_mc.events.clear();
+                mc_unlock(tok);
+            }
+            g_sampling_start_ms = now_ms;
+            g_last_scan_ms = now_ms;
+            g_scan_pending.store(false, std::memory_order_release);
+#endif
             g_sampling.store(true, std::memory_order_release);
             send_hello(true);
             break;
@@ -165,6 +457,14 @@ void handle_command(const malgrind::Command& cmd) noexcept {
             g_sampling.store(false, std::memory_order_release);
             g_analyses.store(0u, std::memory_order_release);
             g_profiler->clear();
+#ifdef MALGRIND_MEMCHECK
+            {
+                const std::uint32_t tok = mc_lock();
+                g_mc.events.clear();
+                mc_unlock(tok);
+            }
+            g_scan_pending.store(false, std::memory_order_release);
+#endif
             g_flush_cycles = 0;
             if (g_cfg.on_state_change != nullptr) {
                 g_cfg.on_state_change(g_cfg.ctx, false, g_profiler->rate_hz());
@@ -179,6 +479,9 @@ void handle_command(const malgrind::Command& cmd) noexcept {
             break;
         }
         case malgrind::kCmdScan: {
+#ifdef MALGRIND_MEMCHECK
+            g_scan_pending.store(true, std::memory_order_release);
+#endif
             if (g_cfg.on_scan != nullptr) {
                 g_cfg.on_scan(g_cfg.ctx);
             }
@@ -240,6 +543,15 @@ extern "C" bool malgrind_cortexm_init(const CortexMConfig& cfg) noexcept {
     g_last_heap_ms = now_ms;
     // Offset by kHelloMs so the first sleeping poll() emits a HELLO beacon immediately.
     g_last_hello_ms = static_cast<std::uint32_t>(now_ms - kHelloMs);
+#ifdef MALGRIND_MEMCHECK
+    g_mc.clear();
+    g_alloc_seq = 0;
+    g_error_seq = 0;
+    g_scan_seq = 0;
+    g_sampling_start_ms = now_ms;
+    g_last_scan_ms = now_ms;
+    g_scan_pending.store(false, std::memory_order_release);
+#endif
 
     g_analyses.store(cfg.start_sampling ? supported_caps() : 0u, std::memory_order_release);
     g_sampling.store(cfg.start_sampling, std::memory_order_release);
@@ -312,9 +624,16 @@ extern "C" void malgrind_cortexm_poll() noexcept {
 
     if (sampling) {
         const std::uint32_t analyses = g_analyses.load(std::memory_order_acquire);
-        if ((analyses & malgrind::kCapSamples) != 0u &&
+        if ((analyses & (malgrind::kCapSamples | malgrind::kCapAllocs | malgrind::kCapErrors)) != 0u &&
             static_cast<std::uint32_t>(now_ms - g_last_flush_ms) >= kFlushMs) {
-            flush_samples();
+            if ((analyses & malgrind::kCapSamples) != 0u) {
+                flush_samples();
+            }
+#ifdef MALGRIND_MEMCHECK
+            if ((analyses & (malgrind::kCapAllocs | malgrind::kCapErrors)) != 0u) {
+                flush_memcheck(static_cast<std::uint32_t>(now_ms - g_sampling_start_ms), analyses);
+            }
+#endif
             g_last_flush_ms = g_cfg.millis(g_cfg.ctx);
         }
         if (g_cfg.heap_stats != nullptr && (analyses & malgrind::kCapHeap) != 0u &&
@@ -322,6 +641,17 @@ extern "C" void malgrind_cortexm_poll() noexcept {
             send_heap(now_ms);
             g_last_heap_ms = now_ms;
         }
+#ifdef MALGRIND_MEMCHECK
+        const bool is_isr = g_cfg.in_isr != nullptr && g_cfg.in_isr(g_cfg.ctx);
+        if (!is_isr && g_cfg.collect_roots != nullptr && (analyses & malgrind::kCapAllocs) != 0u) {
+            const bool requested = g_scan_pending.load(std::memory_order_acquire);
+            if (requested || static_cast<std::uint32_t>(now_ms - g_last_scan_ms) >= kScanMs) {
+                g_scan_pending.store(false, std::memory_order_release);
+                run_cortexm_leak_scan(static_cast<std::uint32_t>(now_ms - g_sampling_start_ms));
+                g_last_scan_ms = g_cfg.millis(g_cfg.ctx);
+            }
+        }
+#endif
     } else {
         if (static_cast<std::uint32_t>(now_ms - g_last_hello_ms) >= kHelloMs) {
             send_hello(false);
@@ -329,3 +659,78 @@ extern "C" void malgrind_cortexm_poll() noexcept {
         }
     }
 }
+
+#ifdef MALGRIND_MEMCHECK
+extern "C" void malgrind_cortexm_record_alloc(std::uintptr_t addr, std::size_t size, std::uint32_t ret_pc) noexcept {
+    if (addr == 0u || !g_initialized.load(std::memory_order_acquire)) return;
+    const std::uint32_t sz32 = size > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<std::uint32_t>(size);
+    const std::uint32_t pc = ret_pc & ~1u;
+    const bool record_event =
+        g_sampling.load(std::memory_order_acquire) &&
+        ((g_analyses.load(std::memory_order_acquire) & malgrind::kCapAllocs) != 0u);
+    const std::uint32_t t_ms = record_event ? mc_elapsed_ms() : 0u;
+
+    const std::uint32_t tok = mc_lock();
+    g_mc.track_alloc(addr, sz32, pc);
+    if (record_event) {
+        malgrind::AllocEvent ev{};
+        ev.op = 0u;
+        ev.t_ms = t_ms;
+        ev.addr = static_cast<std::uint32_t>(addr);
+        ev.size = sz32;
+        if (pc != 0u) {
+            ev.depth = 1u;
+            ev.pcs[0] = pc;
+        }
+        (void)g_mc.events.push_alloc(ev);
+    }
+    mc_unlock(tok);
+}
+
+extern "C" void malgrind_cortexm_record_free(std::uintptr_t addr) noexcept {
+    if (addr == 0u || !g_initialized.load(std::memory_order_acquire)) return;
+    const bool record_event =
+        g_sampling.load(std::memory_order_acquire) &&
+        ((g_analyses.load(std::memory_order_acquire) & malgrind::kCapAllocs) != 0u);
+    const std::uint32_t t_ms = record_event ? mc_elapsed_ms() : 0u;
+
+    const std::uint32_t tok = mc_lock();
+    g_mc.track_free(addr);
+    if (record_event) {
+        malgrind::AllocEvent ev{};
+        ev.op = 1u;
+        ev.t_ms = t_ms;
+        ev.addr = static_cast<std::uint32_t>(addr);
+        ev.size = 0u;
+        ev.depth = 0u;
+        (void)g_mc.events.push_alloc(ev);
+    }
+    mc_unlock(tok);
+}
+
+extern "C" void malgrind_cortexm_record_error(std::uint8_t code, std::uint32_t arg, std::uint32_t ret_pc) noexcept {
+    if (!g_initialized.load(std::memory_order_acquire)) return;
+    if (!g_sampling.load(std::memory_order_acquire)) return;
+    if ((g_analyses.load(std::memory_order_acquire) & malgrind::kCapErrors) == 0u) return;
+
+    malgrind::ErrorEvent ev{};
+    ev.t_ms = mc_elapsed_ms();
+    ev.code = code;
+    ev.arg = arg;
+    const std::uint32_t pc = ret_pc & ~1u;
+    if (pc != 0u) {
+        ev.depth = 1u;
+        ev.pcs[0] = pc;
+    }
+
+    const std::uint32_t tok = mc_lock();
+    (void)g_mc.events.push_error(ev);
+    mc_unlock(tok);
+}
+
+extern "C" void malgrind_cortexm_scratch_span(std::uintptr_t* begin, std::uintptr_t* end) noexcept {
+    const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(&g_mc);
+    if (begin != nullptr) *begin = b;
+    if (end != nullptr) *end = b + sizeof(g_mc);
+}
+#endif

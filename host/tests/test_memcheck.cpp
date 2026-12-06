@@ -223,6 +223,90 @@ void symbolized_inlined_and_allocator_frames() {
     fs::remove_all(root);
 }
 
+void scan_meta_regions_duration_and_truncation() {
+    Symbolizer sym({}, {});
+    LeakTracker tracker(sym);
+
+    // Same call site allocates in both internal and external regions: must produce two distinct leak rows.
+    tracker.add_allocs({.seq = 1,
+                        .records = {
+                            make_alloc(100, 0x3ffb1000, 128, {0x400d1000}),
+                            make_alloc(120, 0x3c001000, 256, {0x400d1000}),
+                        }});
+    const LeakEntry internal_leak{0x3ffb1000, 128, 0, kLeakDefinite};
+    const LeakEntry external_leak{0x3c001000, 256, 0, kLeakDefinite};
+
+    add_scan(tracker, 10, 1000, {internal_leak, external_leak});
+    add_scan(tracker, 11, 6000, {internal_leak, external_leak});
+
+    // Backward compatibility before ScanMeta arrives: empty region, scan_us=0, lost_untruncated=lost.
+    const auto no_meta = json::parse(tracker.json());
+    assert(no_meta["scan"]["scan_us"] == 0);
+    assert(no_meta["scan"]["lost_untruncated"] == 2);
+    assert(no_meta["leaks"].size() == 1);
+    assert(no_meta["leaks"][0]["region"] == "");
+
+    // Wire round-trip of ScanMeta for seq 11.
+    malgrind::ScanMeta raw{};
+    raw.seq = 11;
+    raw.scan_us = 3450;
+    raw.regions_mask = (1u << kScanRegionInternal) | (1u << kScanRegionExternal);
+    raw.lost_untruncated = 1500;
+    raw.n_ranges = 2;
+    raw.ranges[0] = {kScanRegionInternal, 0x3ffb0000u, 0x3ffc0000u};
+    raw.ranges[1] = {kScanRegionExternal, 0x3c000000u, 0x3c400000u};
+
+    std::uint8_t wire_buf[128]{};
+    const std::size_t wire_n = encode_scan_meta(wire_buf, sizeof(wire_buf), raw);
+    assert(wire_n > 0);
+    FrameReader reader;
+    const auto fed = reader.feed({wire_buf, wire_n});
+    assert(fed.messages.size() == 1 && std::holds_alternative<malgrind::host::ScanMeta>(fed.messages[0]));
+    tracker.add_scan_meta(std::get<malgrind::host::ScanMeta>(fed.messages[0]));
+
+    const auto with_meta = json::parse(tracker.json());
+    assert(with_meta["scan"]["scan_us"] == 3450);
+    assert(with_meta["scan"]["lost"] == 2);
+    assert(with_meta["scan"]["lost_untruncated"] == 1500);
+    assert(with_meta["leaks"].size() == 2);
+    assert(with_meta["leaks"][0]["region"] == "external" && with_meta["leaks"][0]["bytes"] == 256);
+    assert(with_meta["leaks"][1]["region"] == "internal" && with_meta["leaks"][1]["bytes"] == 128);
+}
+
+void incremental_live_cache_parity_and_out_of_order() {
+    Symbolizer sym({}, {});
+    LeakTracker tracker(sym);
+
+    tracker.add_allocs({.seq = 1,
+                        .records = {
+                            make_alloc(100, 0x1000, 100, {0x400d1000}),
+                            make_alloc(200, 0x2000, 200, {0x400d2000}),
+                        }});
+    auto live1 = json::parse(tracker.json());
+    auto hist1 = json::parse(tracker.json(200ms));
+    assert(live1["live_bytes"] == 300 && live1["live_allocs"] == 2);
+    assert(live1 == hist1);
+
+    // Incremental append: overwrite 0x1000 and free 0x2000.
+    tracker.add_allocs({.seq = 2,
+                        .records = {
+                            make_alloc(300, 0x1000, 150, {0x400d1000}),
+                            make_free(400, 0x2000),
+                            make_alloc(500, 0x3000, 50, {0x400d3000}),
+                        }});
+    auto live2 = json::parse(tracker.json());
+    auto hist2 = json::parse(tracker.json(500ms));
+    assert(live2["live_bytes"] == 200 && live2["live_allocs"] == 2);
+    assert(live2 == hist2);
+
+    // Out-of-order insertion (t_ms = 250 < 500): must reset cache and match full replay.
+    tracker.add_allocs({.seq = 3, .records = {make_free(250, 0x1000), make_alloc(260, 0x4000, 75, {0x400d4000})}});
+    auto live3 = json::parse(tracker.json());
+    auto hist3 = json::parse(tracker.json(500ms));
+    assert(live3["live_bytes"] == 275 && live3["live_allocs"] == 3);
+    assert(live3 == hist3);
+}
+
 } // namespace
 
 int main() {
@@ -232,5 +316,7 @@ int main() {
     scans_arrive_in_parts_and_broken_ones_are_dropped();
     errors_and_dropped_events();
     symbolized_inlined_and_allocator_frames();
+    scan_meta_regions_duration_and_truncation();
+    incremental_live_cache_parity_and_out_of_order();
     std::puts("memcheck ok");
 }

@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   errorLabel,
   formatAgeMs,
+  formatScanDuration,
   LEAK_KINDS,
   leakFrame,
   memcheckProblemCount,
+  regionLabel,
   sortLeaks,
 } from './memcheck';
 import type { LeakGroup, MemcheckData } from './types';
@@ -153,5 +155,30 @@ describe('leak kinds', () => {
     expect(sortLeaks(mixed, 'kind', 'asc').map((r) => r.kind)).toEqual(['definitely', 'indirectly', 'possibly']);
     expect(sortLeaks(mixed, 'kind', 'desc').map((r) => r.kind)).toEqual(['possibly', 'indirectly', 'definitely']);
     expect(Object.values(LEAK_KINDS).map((k) => k.label)).toEqual(['Definitely lost', 'Indirectly lost', 'Possibly lost']);
+  });
+});
+
+describe('formatScanDuration and regionLabel', () => {
+  it('formats scan durations in ms and hides empty/zero values', () => {
+    expect(formatScanDuration(undefined)).toBe('');
+    expect(formatScanDuration(0)).toBe('');
+    expect(formatScanDuration(-10)).toBe('');
+    expect(formatScanDuration(450)).toBe('0.5 ms');
+    expect(formatScanDuration(1850)).toBe('1.9 ms');
+    expect(formatScanDuration(12_340)).toBe('12.3 ms');
+  });
+
+  it('normalizes chip-neutral region labels and tie-breaks leaks by region', () => {
+    expect(regionLabel(undefined)).toBe('');
+    expect(regionLabel('')).toBe('');
+    expect(regionLabel('internal')).toBe('internal');
+    expect(regionLabel('external')).toBe('external');
+    expect(regionLabel('iram')).toBe('iram');
+
+    const sameSite: LeakGroup[] = [
+      { kind: 'definitely', region: 'internal', stack: ['main', 'alloc_buf'], count: 1, bytes: 128, oldest_ms: 100 },
+      { kind: 'definitely', region: 'external', stack: ['main', 'alloc_buf'], count: 1, bytes: 128, oldest_ms: 100 },
+    ];
+    expect(sortLeaks(sameSite, 'kind', 'asc').map((r) => r.region)).toEqual(['external', 'internal']);
   });
 });

@@ -68,6 +68,10 @@ baud = os.environ.get("MALGRIND_TELEMETRY_BAUD", "").strip()
 if baud:
     defines.append(("MALGRIND_TELEMETRY_BAUD", baud))
 
+memcheck = os.environ.get("MALGRIND_MEMCHECK", "").strip() == "1"
+if memcheck:
+    defines.append(("MALGRIND_MEMCHECK", "1"))
+
 malgrind_env.AppendUnique(CPPDEFINES=defines)
 
 sources = [
@@ -76,6 +80,11 @@ sources = [
     ("cortexm", os.path.join(platforms_dir, "cortexm", "src", "cortexm.cpp")),
     ("stm32", os.path.join(agent_dir, "autostart.cpp")),
 ]
+if memcheck:
+    sources.extend([
+        ("core", os.path.join(core_dir, "src", "events.cpp")),
+        ("core", os.path.join(core_dir, "src", "leakscan.cpp")),
+    ])
 
 objs = []
 for subdir, src_path in sources:
@@ -85,9 +94,16 @@ for subdir, src_path in sources:
 
 env.Append(PIOBUILDFILES=objs)  # noqa: F821
 
-env.Append(  # noqa: F821
-    LINKFLAGS=[
-        "-Wl,--wrap=SysTick_Handler",
-        "-Wl,-u,malgrind_stm32_autostart_link",
-    ]
-)
+linkflags = [
+    "-Wl,--wrap=SysTick_Handler",
+    "-Wl,-u,malgrind_stm32_autostart_link",
+]
+if memcheck:
+    linkflags.extend([
+        "-Wl,--wrap=_malloc_r",
+        "-Wl,--wrap=_calloc_r",
+        "-Wl,--wrap=_realloc_r",
+        "-Wl,--wrap=_free_r",
+    ])
+
+env.Append(LINKFLAGS=linkflags)  # noqa: F821

@@ -53,6 +53,19 @@ export function formatAgeMs(ms: number): string {
   return `${hours} h ${String(totalMinutes % 60).padStart(2, '0')} min`;
 }
 
+/** Format a target scan duration in microseconds as milliseconds (`1.4 ms`), or `''` when absent/zero. */
+export function formatScanDuration(scanUs: number | undefined): string {
+  if (!scanUs || !Number.isFinite(scanUs) || scanUs <= 0) return '';
+  return `${(scanUs / 1000).toFixed(1)} ms`;
+}
+
+/** Normalized chip-neutral region badge text (`internal`, `external`, `iram`, or `''`). */
+export function regionLabel(region: string | undefined): string {
+  if (!region) return '';
+  if (region === 'internal' || region === 'external' || region === 'iram') return region;
+  return region;
+}
+
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -78,6 +91,8 @@ function tieBreakLeak(a: LeakGroup, b: LeakGroup): number {
   if (a.bytes !== b.bytes) return b.bytes - a.bytes;
   if (a.count !== b.count) return b.count - a.count;
   if (a.oldest_ms !== b.oldest_ms) return a.oldest_ms - b.oldest_ms;
+  const byRegion = compareStrings(a.region ?? '', b.region ?? '');
+  if (byRegion !== 0) return byRegion;
   return compareStacks(a.stack, b.stack);
 }
 

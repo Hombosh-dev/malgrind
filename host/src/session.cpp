@@ -217,6 +217,12 @@ void Session::on_bytes(std::span<const std::uint8_t> bytes, Aggregator::Ms t) {
                     ensure_memcheck();
                     memcheck_->add_scan(m);
                     if (auto* agg = ready_.load()) agg->set_agent_status(updated_caps, agent_state_.load());
+                } else if constexpr (std::is_same_v<T, ScanMeta>) {
+                    observed_caps_.fetch_or(kCapAllocs);
+                    const std::uint32_t updated_caps = caps_.fetch_or(kCapAllocs) | kCapAllocs;
+                    ensure_memcheck();
+                    memcheck_->add_scan_meta(m);
+                    if (auto* agg = ready_.load()) agg->set_agent_status(updated_caps, agent_state_.load());
                 } else if constexpr (std::is_same_v<T, AgentError>) {
                     m.t_ms = normalize_target_ms(TargetStream::Errors, m.t_ms);
                     observed_caps_.fetch_or(kCapErrors);

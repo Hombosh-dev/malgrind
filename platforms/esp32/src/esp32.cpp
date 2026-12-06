@@ -12,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
@@ -38,6 +39,12 @@
 
 #if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
 extern "C" char _data_start, _data_end, _bss_start, _bss_end; // linker symbols: the static RAM that roots the leak scan
+#if defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY) && CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+extern "C" char _ext_ram_bss_start, _ext_ram_bss_end;
+#endif
+#if defined(CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY) && CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY
+extern "C" char _ext_ram_noinit_start, _ext_ram_noinit_end;
+#endif
 #endif
 
 namespace {
@@ -62,6 +69,15 @@ constexpr std::uint32_t kSupportedCaps = kCapSamples | kCapHeap | kCapTasks;
 #endif
 constexpr std::size_t kMaxRawTasks = 64;
 constexpr std::size_t kMaxEncodedTasks = 32;
+
+struct PrevTaskRuntime {
+    TaskHandle_t handle = nullptr;
+    std::uint32_t runtime = 0;
+};
+
+// File-scope task stats buffers so run_leak_scan can exclude them from .bss roots.
+TaskStatus_t g_task_raw[kMaxRawTasks]{};
+PrevTaskRuntime g_task_prev[kMaxRawTasks]{};
 
 // ---- Telemetry transport -------------------------------------------------------------------------
 // Frames, HELLO beacons and commands travel over one byte stream picked at build time (Kconfig choice
@@ -376,8 +392,15 @@ void flush_memcheck(std::uint16_t& alloc_seq, std::uint16_t& error_seq, std::uin
     }
 }
 
-void check_heap_integrity(std::uint16_t& error_seq, std::uint32_t t_ms, bool& heap_corrupt_reported) {
-    if (!heap_caps_check_integrity_all(false)) {
+constexpr std::uint32_t kPsramIntegrityMs = 15000;
+
+void check_heap_integrity(std::uint16_t& error_seq, std::uint32_t t_ms, bool& heap_corrupt_reported,
+                          bool check_psram) {
+    bool ok = heap_caps_check_integrity(MALLOC_CAP_INTERNAL, false);
+    if (ok && check_psram && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+        ok = heap_caps_check_integrity(MALLOC_CAP_SPIRAM, false);
+    }
+    if (!ok) {
         if (!heap_corrupt_reported) {
             heap_corrupt_reported = true;
             static std::uint8_t err_buf[128]{};
@@ -395,14 +418,14 @@ void check_heap_integrity(std::uint16_t& error_seq, std::uint32_t t_ms, bool& he
     }
 }
 
-// Reachability scan of the internal heap (see core/include/malgrind/leakscan.hpp), run from flusher_task only.
+// Reachability scan of internal + external heaps (see core/include/malgrind/leakscan.hpp), run from flusher_task only.
 // Heap poisoning (forced on by sdkconfig.memcheck) puts a head in front of every user block: {canary, alloc_size}.
 struct PoisonHead {
     std::uint32_t canary;
     std::size_t alloc_size;
 };
 constexpr std::uint32_t kHeadCanary = 0xABBA1234u; // HEAD_CANARY_PATTERN of IDF's multi_heap_poisoning.c
-constexpr std::size_t kScanSlack = 32;             // blocks allocated between the two walks
+constexpr std::size_t kScanSlack = 32;             // blocks allocated between scans/walks
 constexpr std::size_t kScanPartEntries = 32;
 constexpr std::size_t kScanMaxLost = 1024;
 constexpr std::size_t kScanTxBytes = 512;
@@ -413,6 +436,9 @@ struct HeapFill {
     std::size_t cap;
     std::size_t n;
     std::uintptr_t skip; // the scan's own buffer
+    std::uintptr_t min_addr;
+    std::uintptr_t max_addr;
+    bool overflow;
 };
 
 bool walk_count(walker_heap_into_t, walker_block_info_t block, void* user) {
@@ -422,54 +448,135 @@ bool walk_count(walker_heap_into_t, walker_block_info_t block, void* user) {
 
 bool walk_fill(walker_heap_into_t, walker_block_info_t block, void* user) {
     auto& fill = *static_cast<HeapFill*>(user);
-    if (!block.used || block.size < sizeof(PoisonHead) || fill.n >= fill.cap) return true;
+    if (!block.used || block.size < sizeof(PoisonHead)) return true;
     const auto* head = static_cast<const PoisonHead*>(block.ptr);
     const auto user_addr = reinterpret_cast<std::uintptr_t>(block.ptr) + sizeof(PoisonHead);
-    if (head->canary != kHeadCanary || head->alloc_size > block.size || user_addr == fill.skip) return true;
+    if (head->canary != kHeadCanary || head->alloc_size > block.size - sizeof(PoisonHead) || user_addr == fill.skip) {
+        return true;
+    }
+    if (fill.n >= fill.cap) {
+        fill.overflow = true;
+        return true;
+    }
     fill.out[fill.n++] = ScanBlock{.addr = user_addr, .size = head->alloc_size};
+    const std::uintptr_t block_end = user_addr + (head->alloc_size ? head->alloc_size : 1);
+    if (fill.min_addr == 0 || user_addr < fill.min_addr) fill.min_addr = user_addr;
+    if (block_end > fill.max_addr) fill.max_addr = block_end;
     return true;
 }
 
 std::size_t align4(std::size_t n) { return (n + 3) & ~std::size_t{3}; }
 
+void* alloc_scan_scratch(std::size_t total, bool has_psram) {
+    void* mem = nullptr;
+    if (has_psram) {
+        mem = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!mem) {
+        mem = heap_caps_malloc(total, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!mem) {
+        ESP_LOGW(kTag, "leak scan OOM allocating %u bytes scratch", static_cast<unsigned>(total));
+    }
+    return mem;
+}
+
 void run_leak_scan(std::uint16_t seq, std::uint32_t t_ms) {
     static TaskStatus_t tasks[kMaxRawTasks]{};
+    static std::size_t prev_blocks = 128;
 
     const unsigned core = static_cast<unsigned>(xPortGetCoreID());
     if (core >= kMaxCores) return;
     HookGuard guard(g_hook_depth[core]); // the scan's own allocations are not events
 
-    // One block holds all the scan's memory (blocks, work list, the frames' buffers, task handles): it is on the heap
-    // and not a root, so nothing the scan itself writes can keep a block reachable.
-    std::size_t used = 0;
-    heap_caps_walk(MALLOC_CAP_INTERNAL, walk_count, &used);
-    const std::size_t cap = std::min<std::size_t>(used + kScanSlack, 0xFFFFu);
-    const std::size_t work_at = cap * sizeof(ScanBlock);
-    const std::size_t part_at = align4(work_at + cap * sizeof(std::uint16_t));
-    const std::size_t tx_at = part_at + sizeof(LeakEntry) * kScanPartEntries;
-    const std::size_t handles_at = align4(tx_at + kScanTxBytes);
-    const std::size_t total = handles_at + sizeof(std::uintptr_t) * kMaxRawTasks;
-    void* mem = heap_caps_malloc(total, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const std::int64_t scan_t0 = esp_timer_get_time();
+    const bool has_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
+
+    auto layout_total = [](std::size_t cap, std::size_t& work_at, std::size_t& part_at, std::size_t& tx_at,
+                           std::size_t& handles_at) {
+        work_at = align4(cap * sizeof(ScanBlock));
+        part_at = align4(work_at + cap * sizeof(std::uint32_t));
+        tx_at = part_at + sizeof(LeakEntry) * kScanPartEntries;
+        handles_at = align4(tx_at + kScanTxBytes);
+        return handles_at + sizeof(std::uintptr_t) * kMaxRawTasks;
+    };
+
+    std::size_t cap = prev_blocks + kScanSlack;
+    std::size_t work_at = 0, part_at = 0, tx_at = 0, handles_at = 0;
+    void* mem = alloc_scan_scratch(layout_total(cap, work_at, part_at, tx_at, handles_at), has_psram);
     if (!mem) return;
+
+    ScanMetaRange meta_ranges[4]{};
+    std::uint8_t n_meta_ranges = 0;
+    std::uint8_t regions_mask = 0;
+    std::size_t n_blocks = 0;
+
+    auto do_walks = [&](ScanBlock* blocks_out, std::size_t capacity, std::uintptr_t skip_addr, bool& overflow) {
+        n_meta_ranges = 0;
+        regions_mask = 0;
+        overflow = false;
+
+        // IDF heap_caps_walk uses AND semantics across caps: walk internal and external separately.
+        HeapFill fill_int{blocks_out, capacity, 0, skip_addr, 0, 0, false};
+        heap_caps_walk(MALLOC_CAP_INTERNAL, walk_fill, &fill_int);
+        if (fill_int.max_addr > fill_int.min_addr) {
+            meta_ranges[n_meta_ranges++] = {kScanRegionInternal, static_cast<std::uint32_t>(fill_int.min_addr),
+                                            static_cast<std::uint32_t>(fill_int.max_addr)};
+            regions_mask |= static_cast<std::uint8_t>(1u << kScanRegionInternal);
+        }
+        std::size_t count = fill_int.n;
+        overflow = fill_int.overflow;
+
+        if (has_psram) {
+            HeapFill fill_ext{blocks_out + count, capacity - count, 0, skip_addr, 0, 0, false};
+            heap_caps_walk(MALLOC_CAP_SPIRAM, walk_fill, &fill_ext);
+            if (fill_ext.max_addr > fill_ext.min_addr && n_meta_ranges < 4) {
+                meta_ranges[n_meta_ranges++] = {kScanRegionExternal, static_cast<std::uint32_t>(fill_ext.min_addr),
+                                                static_cast<std::uint32_t>(fill_ext.max_addr)};
+                regions_mask |= static_cast<std::uint8_t>(1u << kScanRegionExternal);
+            }
+            count += fill_ext.n;
+            overflow = overflow || fill_ext.overflow;
+        }
+        return count;
+    };
+
     auto* base = static_cast<std::uint8_t*>(mem);
     auto* blocks = reinterpret_cast<ScanBlock*>(base);
-    auto* work = reinterpret_cast<std::uint16_t*>(base + work_at);
+    bool overflow = false;
+    n_blocks = do_walks(blocks, cap, reinterpret_cast<std::uintptr_t>(mem), overflow);
+
+    if (overflow) {
+        heap_caps_free(mem);
+        std::size_t used = 0;
+        heap_caps_walk(MALLOC_CAP_INTERNAL, walk_count, &used);
+        if (has_psram) heap_caps_walk(MALLOC_CAP_SPIRAM, walk_count, &used);
+        cap = used + kScanSlack;
+        mem = alloc_scan_scratch(layout_total(cap, work_at, part_at, tx_at, handles_at), has_psram);
+        if (!mem) return;
+        base = static_cast<std::uint8_t*>(mem);
+        blocks = reinterpret_cast<ScanBlock*>(base);
+        n_blocks = do_walks(blocks, cap, reinterpret_cast<std::uintptr_t>(mem), overflow);
+    }
+
+    prev_blocks = n_blocks;
+    auto* work = reinterpret_cast<std::uint32_t*>(base + work_at);
     auto* part = reinterpret_cast<LeakEntry*>(base + part_at);
     auto* tx = base + tx_at;
     auto* handles = reinterpret_cast<std::uintptr_t*>(base + handles_at);
 
-    HeapFill fill{blocks, cap, 0, reinterpret_cast<std::uintptr_t>(mem)}; // `mem` is the user address: this buffer is not one of the blocks
-    heap_caps_walk(MALLOC_CAP_INTERNAL, walk_fill, &fill);
-    std::sort(blocks, blocks + fill.n, [](const ScanBlock& a, const ScanBlock& b) { return a.addr < b.addr; });
+    auto by_addr = [](const ScanBlock& a, const ScanBlock& b) { return a.addr < b.addr; };
+    if (!std::is_sorted(blocks, blocks + n_blocks, by_addr)) {
+        std::sort(blocks, blocks + n_blocks, by_addr);
+    }
 
     // This task's stack: only what is live (from this frame up) is read; the dead part below keeps old pointers, such as
     // the block addresses the heap walk just passed through here.
     const auto sp = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
-    const auto after = std::upper_bound(blocks, blocks + fill.n, sp, [](std::uintptr_t v, const ScanBlock& x) { return v < x.addr; });
+    const auto after = std::upper_bound(blocks, blocks + n_blocks, sp, [](std::uintptr_t v, const ScanBlock& x) { return v < x.addr; });
     if (after != blocks && sp < (after - 1)->addr + (after - 1)->size) (after - 1)->scan_from = sp;
 
-    // Roots: .data and .bss (minus the agent's own buffers), and the task handles (a TCB is only linked into kernel
-    // lists by pointers into it, and it owns the task's stack, where the only pointer to a block may be a local variable).
+    // Roots: .data and .bss (minus the agent's own buffers), optional external static segments, and task handles.
     const UBaseType_t ntasks = uxTaskGetSystemState(tasks, static_cast<UBaseType_t>(kMaxRawTasks), nullptr);
     const std::size_t nhandles = std::min<std::size_t>(ntasks, kMaxRawTasks);
     for (std::size_t i = 0; i < nhandles; ++i) handles[i] = reinterpret_cast<std::uintptr_t>(tasks[i].xHandle);
@@ -479,12 +586,21 @@ void run_leak_scan(std::uint16_t seq, std::uint32_t t_ms) {
     };
     ScanRange skip[] = {span(&g_events, sizeof g_events), span(g_flush_allocs, sizeof g_flush_allocs),
                         span(g_flush_errors, sizeof g_flush_errors), span(g_flush_tx, sizeof g_flush_tx),
-                        span(tasks, sizeof tasks)};
+                        span(tasks, sizeof tasks), span(g_task_raw, sizeof g_task_raw),
+                        span(g_task_prev, sizeof g_task_prev)};
     std::sort(std::begin(skip), std::end(skip), [](const ScanRange& a, const ScanRange& b) { return a.begin < b.begin; });
-    ScanRange roots[3 + std::size(skip)];
+    ScanRange roots[5 + std::size(skip)];
     std::size_t nroots = 0;
     roots[nroots++] = {reinterpret_cast<std::uintptr_t>(&_data_start), reinterpret_cast<std::uintptr_t>(&_data_end)};
     roots[nroots++] = span(handles, nhandles * sizeof(std::uintptr_t));
+#if defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY) && CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+    roots[nroots++] = {reinterpret_cast<std::uintptr_t>(&_ext_ram_bss_start),
+                       reinterpret_cast<std::uintptr_t>(&_ext_ram_bss_end)};
+#endif
+#if defined(CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY) && CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY
+    roots[nroots++] = {reinterpret_cast<std::uintptr_t>(&_ext_ram_noinit_start),
+                       reinterpret_cast<std::uintptr_t>(&_ext_ram_noinit_end)};
+#endif
     const auto bss_end = reinterpret_cast<std::uintptr_t>(&_bss_end);
     std::uintptr_t at = reinterpret_cast<std::uintptr_t>(&_bss_start);
     for (const ScanRange& hole : skip) {
@@ -493,19 +609,29 @@ void run_leak_scan(std::uint16_t seq, std::uint32_t t_ms) {
         at = hole.end;
     }
     if (at < bss_end) roots[nroots++] = {at, bss_end};
-    leak_scan(blocks, fill.n, roots, nroots, work);
 
-    std::uint32_t reachable_bytes = 0, lost = 0;
-    for (std::size_t i = 0; i < fill.n; ++i) {
+    ScanOptions scan_opts{};
+    scan_opts.on_chunk = [](void*) { vTaskDelay(1); };
+    scan_opts.chunk_words = 8192;
+    leak_scan(blocks, n_blocks, roots, nroots, work, scan_opts);
+
+    const std::int64_t scan_elapsed = esp_timer_get_time() - scan_t0;
+    const std::uint32_t scan_us = scan_elapsed > 0 ? static_cast<std::uint32_t>(scan_elapsed) : 0u;
+
+    std::uint32_t reachable_bytes = 0, lost = 0, lost_untruncated = 0;
+    for (std::size_t i = 0; i < n_blocks; ++i) {
         if (blocks[i].state == kLeakReachable) reachable_bytes += static_cast<std::uint32_t>(blocks[i].size);
-        else if (lost < kScanMaxLost) ++lost;
+        else {
+            ++lost_untruncated;
+            if (lost < kScanMaxLost) ++lost;
+        }
     }
 
 #if CONFIG_MALGRIND_LEAKSCAN_WHY
     // Why is a block not lost? The newest reachable 64-byte blocks, and where the word that reached them lives.
     if (seq < 4) {
         int shown = 0;
-        for (std::size_t i = fill.n; i-- > 0 && shown < 6;) {
+        for (std::size_t i = n_blocks; i-- > 0 && shown < 6;) {
             const ScanBlock& b = blocks[i];
             if (b.state != kLeakReachable || b.size != 64) continue;
             ++shown;
@@ -520,7 +646,7 @@ void run_leak_scan(std::uint16_t seq, std::uint32_t t_ms) {
             } else if (b.ref_from >= reinterpret_cast<std::uintptr_t>(handles) && b.ref_from < reinterpret_cast<std::uintptr_t>(handles + nhandles)) {
                 where = "task handle";
             } else {
-                const auto holder = std::upper_bound(blocks, blocks + fill.n, b.ref_from, [](std::uintptr_t v, const ScanBlock& x) { return v < x.addr; });
+                const auto holder = std::upper_bound(blocks, blocks + n_blocks, b.ref_from, [](std::uintptr_t v, const ScanBlock& x) { return v < x.addr; });
                 if (holder != blocks) {
                     const ScanBlock& h = *(holder - 1);
                     const char* task = "block";
@@ -541,16 +667,26 @@ void run_leak_scan(std::uint16_t seq, std::uint32_t t_ms) {
     std::size_t next = 0, sent = 0;
     do {
         std::size_t n = 0;
-        for (; next < fill.n && n < kScanPartEntries && sent + n < lost; ++next) {
+        for (; next < n_blocks && n < kScanPartEntries && sent + n < lost; ++next) {
             if (blocks[next].state == kLeakReachable) continue;
             part[n++] = {static_cast<std::uint32_t>(blocks[next].addr), static_cast<std::uint32_t>(blocks[next].size),
                          static_cast<std::uint32_t>(blocks[next].min_ref), blocks[next].state};
         }
         sent += n;
-        const LeakPart header{seq, t_ms, sent >= lost, static_cast<std::uint32_t>(fill.n), reachable_bytes, lost};
+        const LeakPart header{seq, t_ms, sent >= lost, static_cast<std::uint32_t>(n_blocks), reachable_bytes, lost};
         const std::size_t bytes = encode_leaks(tx, kScanTxBytes, header, part, n);
         if (bytes > 0) transport_write(tx, bytes);
     } while (sent < lost);
+
+    ScanMeta meta{};
+    meta.seq = seq;
+    meta.scan_us = scan_us;
+    meta.regions_mask = regions_mask;
+    meta.lost_untruncated = lost_untruncated > 0xFFFFu ? 0xFFFFu : static_cast<std::uint16_t>(lost_untruncated);
+    meta.n_ranges = n_meta_ranges;
+    for (std::uint8_t i = 0; i < n_meta_ranges; ++i) meta.ranges[i] = meta_ranges[i];
+    const std::size_t meta_bytes = encode_scan_meta(tx, kScanTxBytes, meta);
+    if (meta_bytes > 0) transport_write(tx, meta_bytes);
 
     heap_caps_free(mem);
 }
@@ -655,11 +791,6 @@ void send_heap_stats(std::uint16_t seq, std::uint32_t t_ms) {
     if (n > 0) transport_write(buf, n);
 }
 
-struct PrevTaskRuntime {
-    TaskHandle_t handle = nullptr;
-    std::uint32_t runtime = 0;
-};
-
 std::uint8_t task_core(const TaskStatus_t& st) noexcept {
 #ifdef CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID
     if (st.xCoreID == static_cast<BaseType_t>(tskNO_AFFINITY) || st.xCoreID < 0) return 0xffu;
@@ -674,8 +805,8 @@ std::uint8_t task_core(const TaskStatus_t& st) noexcept {
 // Captures up to kMaxRawTasks (64) tasks and caps encoded output at kMaxEncodedTasks (32),
 // keeping the highest-delta tasks if more than 32 exist.
 void send_task_stats(std::uint16_t seq, std::uint32_t t_ms, bool reset_history) {
-    static TaskStatus_t raw[kMaxRawTasks]{};
-    static PrevTaskRuntime prev[kMaxRawTasks]{};
+    auto& raw = g_task_raw;
+    auto& prev = g_task_prev;
     static std::size_t prev_count = 0;
     static bool has_prev_total = false;
     static std::uint32_t prev_total_rt = 0;
@@ -841,6 +972,9 @@ void flusher_task(void*) {
 #endif
     TickType_t last_stats = last_flush;
     TickType_t last_scan = last_flush;
+#if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
+    TickType_t last_psram_integrity = last_flush;
+#endif
 
     send_hello(hello_seq++, sampling, analyses);
 
@@ -953,7 +1087,9 @@ void flusher_task(void*) {
                 }
 #if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
                 if (analyses & kCapErrors) {
-                    check_heap_integrity(error_seq, t_ms, heap_corrupt_reported);
+                    const bool check_psram = elapsed_ms(now, last_psram_integrity) >= kPsramIntegrityMs;
+                    check_heap_integrity(error_seq, t_ms, heap_corrupt_reported, check_psram);
+                    if (check_psram) last_psram_integrity = now;
                 }
 #endif
                 last_stats = now;

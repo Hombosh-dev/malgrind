@@ -12,6 +12,7 @@
 //   ExceptionFrame on MSP or PSP, providing deterministic O(1) depth-2 attribution (leaf +
 //   immediate caller, filtering out ARM EXC_RETURN 0xFxxxxxxx sentinels).
 
+#include "malgrind/leakscan.hpp"
 #include "malgrind/profiler.hpp"
 
 #include <cstddef>
@@ -47,6 +48,13 @@ struct CortexMConfig {
     std::size_t (*heap_stats)(void* ctx, malgrind::HeapRegion* out, std::size_t max_n) = nullptr;
     void (*settle)(void* ctx) = nullptr;
     void (*on_scan)(void* ctx) = nullptr;
+
+    // Optional memcheck callbacks (used when built with MALGRIND_MEMCHECK=1).
+    std::uint32_t (*lock)(void* ctx) = nullptr;
+    void (*unlock)(void* ctx, std::uint32_t token) = nullptr;
+    std::size_t (*collect_roots)(void* ctx, malgrind::ScanRange* out, std::size_t max_n) = nullptr;
+    std::uint32_t (*time_us)(void* ctx) = nullptr;
+    bool (*in_isr)(void* ctx) = nullptr;
 };
 
 } // namespace malgrind::platform
@@ -71,6 +79,13 @@ void malgrind_cortexm_sample_isr(std::uint8_t core_id, const malgrind::platform:
 // and flushes buffered sample frames (250 ms).
 void malgrind_cortexm_poll() noexcept;
 
+#ifdef MALGRIND_MEMCHECK
+void malgrind_cortexm_record_alloc(std::uintptr_t addr, std::size_t size, std::uint32_t ret_pc) noexcept;
+void malgrind_cortexm_record_free(std::uintptr_t addr) noexcept;
+void malgrind_cortexm_record_error(std::uint8_t code, std::uint32_t arg, std::uint32_t ret_pc) noexcept;
+void malgrind_cortexm_scratch_span(std::uintptr_t* begin, std::uintptr_t* end) noexcept;
+#endif
+
 } // extern "C"
 
 namespace malgrind::platform {
@@ -79,6 +94,12 @@ using ::malgrind_cortexm_init;
 using ::malgrind_cortexm_poll;
 using ::malgrind_cortexm_sample_isr;
 using ::malgrind_cortexm_set_cpu_hz;
+#ifdef MALGRIND_MEMCHECK
+using ::malgrind_cortexm_record_alloc;
+using ::malgrind_cortexm_record_error;
+using ::malgrind_cortexm_record_free;
+using ::malgrind_cortexm_scratch_span;
+#endif
 
 } // namespace malgrind::platform
 
