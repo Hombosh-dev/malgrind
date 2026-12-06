@@ -9,6 +9,7 @@
 #include <cctype>
 #include <format>
 #include <fstream>
+#include <stdexcept>
 #include <tuple>
 
 namespace fs = std::filesystem;
@@ -25,7 +26,16 @@ bool valid_id(std::string_view id) {
 // project.json is replaced atomically: a crash leaves the old file or the new one, never half of one.
 void write_project(const fs::path& dir, const ProjectMeta& p) {
     const auto tmp = dir / "project.json.tmp";
-    std::ofstream(tmp, std::ios::trunc) << nlohmann::json(p).dump(2);
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        out << nlohmann::json(p).dump(2);
+        out.flush();
+        if (!out) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            throw std::runtime_error(std::format("cannot write {}", os::to_utf8(tmp)));
+        }
+    }
     fs::rename(tmp, dir / "project.json");
 }
 
@@ -89,7 +99,12 @@ ProjectMeta ProjectStore::create(ProjectMeta meta, const fs::path& elf) {
     if (!elf.empty()) {
         std::error_code ec;
         fs::copy_file(elf, dir / "firmware.elf", fs::copy_options::overwrite_existing, ec);
-        if (!ec) meta.elf = dir / "firmware.elf";
+        if (ec) {
+            std::error_code rm_ec;
+            fs::remove_all(dir, rm_ec);
+            throw std::runtime_error(std::format("cannot copy ELF {}: {}", os::to_utf8(elf), ec.message()));
+        }
+        meta.elf = dir / "firmware.elf";
     }
     write_project(dir, meta);
     return meta;

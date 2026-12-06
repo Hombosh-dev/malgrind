@@ -83,10 +83,11 @@ std::vector<std::vector<std::string>> query_addr2line(const fs::path& tool, cons
 
 } // namespace
 
-fs::path find_addr2line(Arch arch) {
+fs::path find_addr2line(Arch arch, fs::path home) {
     std::vector<fs::path> dirs;
     if (const auto path = os::get_env("PATH")) dirs = os::split_path_list(*path);
-    for (const auto& core : os::platformio_core_dirs(os::home_dir())) {
+    const fs::path effective_home = home.empty() ? os::home_dir() : home;
+    for (const auto& core : os::platformio_core_dirs(effective_home)) {
         std::error_code ec;
         for (const auto& pkg : fs::directory_iterator(core / "packages", ec))
             if (os::to_utf8(pkg.path().filename()).starts_with("toolchain-")) dirs.push_back(pkg.path() / "bin");
@@ -94,7 +95,7 @@ fs::path find_addr2line(Arch arch) {
     for (const auto& name : tool_names(arch)) {
         const auto bin = os::exe_name(name);
         for (const auto& dir : dirs)
-            if (std::error_code ec; fs::exists(dir / bin, ec)) return dir / bin;
+            if (std::error_code ec; fs::is_regular_file(dir / bin, ec)) return dir / bin;
     }
     return {};
 }

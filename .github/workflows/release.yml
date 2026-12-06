@@ -5,20 +5,28 @@ name: release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      # the tag, VERSION and the copies in the app must all say the same
-      - run: node scripts/version.mjs check --tag "$GITHUB_REF_NAME"
+      # on tag pushes, the tag, VERSION and the copies in the app must all say the same
+      - name: Check version consistency
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            node scripts/version.mjs check --tag "$GITHUB_REF_NAME"
+          else
+            node scripts/version.mjs check
+          fi
+      - run: node scripts/check-portability.mjs
 
   package:
     needs: verify
@@ -58,47 +66,99 @@ jobs:
       - run: pnpm tauri build --bundles ${{ matrix.bundle }}
         working-directory: app
 
-      - name: Smoke test the package (version, engine runs, agent sources are inside)
+      - name: Smoke test the package (version, serve RPC, agent sources, platform checks)
         shell: bash
         run: |
           set -euo pipefail
           version=$(cat VERSION)
           bundle_dir=app/src-tauri/target/release/bundle/${{ matrix.bundle }}
+
+          check_agent_src() {
+            local root="$1"
+            for rel in \
+              core/include/malgrind/profiler.hpp \
+              core/include/malgrind/command.hpp \
+              core/include/malgrind/events.hpp \
+              core/include/malgrind/leakscan.hpp \
+              platforms/esp32/src/esp32.cpp \
+              platforms/cortexm/src/cortexm.cpp \
+              agent/esp32/family.json \
+              agent/esp32/inject.py \
+              agent/esp32/sdkconfig.agent \
+              agent/esp32/sdkconfig.memcheck \
+              agent/stm32/family.json \
+              agent/stm32/inject.py \
+              agent/stm32/autostart.cpp \
+              agent/rp2040/family.json \
+              agent/rp2040/inject.py \
+              agent/rp2040/autostart.cpp; do
+              test -f "$root/$rel" || { echo "missing bundled file: $root/$rel" >&2; exit 1; }
+            done
+          }
+
+          check_serve() {
+            local cli="$1"
+            local agent_src="$2"
+            local out
+            out=$(printf '{"id":1,"cmd":"hello"}\n{"id":2,"cmd":"setup"}\n{"id":3,"cmd":"devices"}\n' \
+              | "$cli" serve --agent-dir "$agent_src")
+            echo "$out"
+            local ok_count
+            ok_count=$(printf '%s\n' "$out" | grep -c '"ok":true' || true)
+            if [ "$ok_count" -ne 3 ]; then
+              echo "expected 3 ok:true replies from malgrind-cli serve, got $ok_count" >&2
+              exit 1
+            fi
+          }
+
           if [ "${{ matrix.bundle }}" = deb ]; then
             deb=$(ls "$bundle_dir"/*.deb)
             dpkg-deb -I "$deb" | grep -q "Version: $version"
+            rm -rf /tmp/pkg
             dpkg-deb -x "$deb" /tmp/pkg
-            /tmp/pkg/usr/bin/malgrind-cli --version | grep -q "$version"
-            test -f /tmp/pkg/usr/lib/malgrind/agent-src/agent/esp32/family.json
-            test -f /tmp/pkg/usr/lib/malgrind/agent-src/agent/esp32/inject.py
-            test -f /tmp/pkg/usr/lib/malgrind/agent-src/agent/stm32/family.json
-            test -f /tmp/pkg/usr/lib/malgrind/agent-src/agent/stm32/inject.py
-            test -f /tmp/pkg/usr/lib/malgrind/agent-src/agent/rp2040/family.json
-            test -f /tmp/pkg/usr/lib/malgrind/agent-src/agent/rp2040/inject.py
+            cli=/tmp/pkg/usr/bin/malgrind-cli
+            agent_src=/tmp/pkg/usr/lib/malgrind/agent-src
+            "$cli" --version | grep -q "$version"
+            check_agent_src "$agent_src"
+            check_serve "$cli" "$agent_src"
           elif [ "${{ matrix.bundle }}" = dmg ]; then
             dmg=$(ls "$bundle_dir"/*.dmg)
+            trap 'hdiutil detach /tmp/dmg || true' EXIT
             hdiutil attach -nobrowse -readonly -mountpoint /tmp/dmg "$dmg"
             app=/tmp/dmg/malgrind.app
-            "$app/Contents/MacOS/malgrind-cli" --version | grep -q "$version"
-            test -f "$app/Contents/Resources/agent-src/agent/esp32/family.json"
-            test -f "$app/Contents/Resources/agent-src/agent/esp32/inject.py"
-            test -f "$app/Contents/Resources/agent-src/agent/stm32/family.json"
-            test -f "$app/Contents/Resources/agent-src/agent/stm32/inject.py"
-            test -f "$app/Contents/Resources/agent-src/agent/rp2040/family.json"
-            test -f "$app/Contents/Resources/agent-src/agent/rp2040/inject.py"
-            hdiutil detach /tmp/dmg
+            cli="$app/Contents/MacOS/malgrind-cli"
+            agent_src="$app/Contents/Resources/agent-src"
+            "$cli" --version | grep -q "$version"
+            otool -l "$cli" | grep -q "minos 13.3"
+            codesign --verify "$app"
+            codesign --verify "$cli"
+            check_agent_src "$agent_src"
+            check_serve "$cli" "$agent_src"
           else
             setup=$(ls "$bundle_dir"/*.exe)
             pkg_dir="$RUNNER_TEMP/malgrind-pkg"
             rm -rf "$pkg_dir"
-            MSYS_NO_PATHCONV=1 "$setup" /S /D="$(cygpath -w "$pkg_dir")"
-            "$pkg_dir/malgrind-cli.exe" --version | grep -q "$version"
-            test -f "$pkg_dir/agent-src/agent/esp32/family.json"
-            test -f "$pkg_dir/agent-src/agent/esp32/inject.py"
-            test -f "$pkg_dir/agent-src/agent/stm32/family.json"
-            test -f "$pkg_dir/agent-src/agent/stm32/inject.py"
-            test -f "$pkg_dir/agent-src/agent/rp2040/family.json"
-            test -f "$pkg_dir/agent-src/agent/rp2040/inject.py"
+            win_pkg_dir=$(cygpath -w "$pkg_dir")
+            MSYS_NO_PATHCONV=1 "$setup" /S /D=$win_pkg_dir
+            cli="$pkg_dir/malgrind-cli.exe"
+            agent_src="$pkg_dir/agent-src"
+            "$cli" --version | grep -q "$version"
+            if command -v objdump >/dev/null 2>&1; then
+              deps=$(objdump -p "$cli" | grep -i 'DLL Name:' || true)
+            else
+              vs=$(/c/"Program Files (x86)"/"Microsoft Visual Studio"/Installer/vswhere.exe \
+                -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+                -property installationPath | tr -d '\r')
+              dumpbin=$(find "$(cygpath -u "$vs")/VC/Tools/MSVC" -name dumpbin.exe -path '*/Hostx64/x64/*' | head -n 1)
+              deps=$("$dumpbin" /dependents "$(cygpath -w "$cli")")
+            fi
+            echo "$deps"
+            if echo "$deps" | grep -Eqi 'VCRUNTIME140|MSVCP140'; then
+              echo "malgrind-cli.exe must not depend on dynamic MSVC runtime DLLs" >&2
+              exit 1
+            fi
+            check_agent_src "$agent_src"
+            check_serve "$cli" "$agent_src"
           fi
 
       - uses: actions/upload-artifact@v7
@@ -109,7 +169,8 @@ jobs:
 
   release:
     needs: package
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
     permissions:
       contents: write # create the release and attach the files
     env:
@@ -124,7 +185,8 @@ jobs:
       - name: Publish
         run: |
           set -euo pipefail
-          (cd dist && sha256sum * > SHA256SUMS)
+          (cd dist && rm -f SHA256SUMS && sha256sum -- * > ../SHA256SUMS)
+          mv SHA256SUMS dist/SHA256SUMS
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber   # a re-run replaces the files
           else

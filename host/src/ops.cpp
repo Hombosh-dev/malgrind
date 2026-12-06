@@ -2,6 +2,7 @@
 
 #include "backup.hpp"
 #include "discover.hpp"
+#include "os/paths.hpp"
 #include "os/process.hpp"
 #include "settings.hpp"
 #include "store.hpp"
@@ -107,6 +108,7 @@ std::unique_ptr<ByteSource> open_device_source(const Device& dev, const SourceFa
 std::unique_ptr<ByteSource> open_after_upload(const std::string& device_ref,
                                               const std::function<std::vector<Device>()>& devices_fn,
                                               const SourceFactory& factory, unsigned baud) {
+    int busy_attempts = 0;
     for (int attempt = 0;; ++attempt) {
         const auto now = devices_fn ? devices_fn() : list_devices();
         const auto dev = resolve_device(device_ref, now);
@@ -119,6 +121,12 @@ std::unique_ptr<ByteSource> open_after_upload(const std::string& device_ref,
         auto res = open_device_result(*dev, resolve_baud(baud, dev->family_hint), factory);
         if (auto* source = std::get_if<std::unique_ptr<ByteSource>>(&res)) return std::move(*source);
         const auto& failure = std::get<os::OpenFailure>(res);
+        if (failure.kind == os::OpenError::Busy && busy_attempts < 5) {
+            ++busy_attempts;
+            if (attempt >= 20) throw open_error(dev->path, failure);
+            std::this_thread::sleep_for(250ms);
+            continue;
+        }
         if (!failure.transient || attempt >= 20) throw open_error(dev->path, failure);
         std::this_thread::sleep_for(250ms);
     }
@@ -242,7 +250,7 @@ void flash_agent(const Prepared& p, const fs::path& home, const fs::path& backup
         if (!part) throw std::runtime_error("invalid board identity key: " + board.key);
         std::error_code ec;
         fs::create_directories(part->parent_path(), ec);
-        if (ec) throw std::runtime_error(std::format("cannot create {}: {}", part->parent_path().string(), ec.message()));
+        if (ec) throw std::runtime_error(std::format("cannot create {}: {}", os::to_utf8(part->parent_path()), ec.message()));
         try {
             p.family->read_flash(tools, p.port, board, *part, on_line);
             if (fs::file_size(*part, ec) != board.flash_bytes || ec) throw std::runtime_error("the backup file is incomplete");
@@ -257,17 +265,18 @@ void flash_agent(const Prepared& p, const fs::path& home, const fs::path& backup
             auto done = *part;
             done.replace_extension(); // "x.bin.part" -> "x.bin"
             fs::rename(*part, done);
-            on_line("backup saved: " + done.string());
+            on_line("backup saved: " + os::to_utf8(done));
         }
     }
     run_pio(upload, on_line); // nothing left to compile
 }
 
-void restore_flash(const fs::path& pio, const fs::path& home, const std::string& port, const fs::path& backup_dir, const LineFn& on_line) {
+void restore_flash(const fs::path& pio, const fs::path& home, const std::string& port, const fs::path& backup_dir,
+                   const LineFn& on_line, std::string_view family_hint) {
     const ToolContext tools{home, pio, {}};
     std::optional<std::pair<const Family*, BoardIdentity>> found;
     std::string last_error;
-    for (const Family* f : identify_candidates({}, true)) {
+    for (const Family* f : identify_candidates(family_hint, true)) {
         try {
             found.emplace(f, f->identify(tools, port, on_line));
             break;
@@ -282,17 +291,19 @@ void restore_flash(const fs::path& pio, const fs::path& home, const std::string&
         throw std::runtime_error(std::format(
             "no backup of this board ({}): malgrind takes one when it first flashes the agent onto a board. If you have this firmware's project, use \"Rebuild my project instead\"",
             board.key));
-    on_line("restoring " + file->string());
+    on_line("restoring " + os::to_utf8(*file));
     family->write_flash(tools, port, *file, on_line);
 }
 
 fs::path clone_project(const GithubRepo& repo, const fs::path& dest, const LineFn& on_line) {
     const auto git = os::find_in_path("git");
     if (!git) throw std::runtime_error("git was not found: install git to open a project from GitHub");
-    // protocol.allow=never then https only: whatever the link says, git speaks nothing but https here
-    const int code = os::run_lines({git->string(), "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "clone", "--depth", "1",
-                                "--progress", "--", repo.url, dest.string()},
-                               {"GIT_TERMINAL_PROMPT=0"}, on_line);
+    // protocol.allow=never then https only: whatever the link says, git speaks nothing but https here.
+    // core.symlinks=false keeps untrusted repos from creating symlinks pointing outside the clone dir.
+    const int code = os::run_lines({os::to_utf8(*git), "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+                                    "-c", "core.symlinks=false", "clone", "--depth", "1", "--progress", "--", repo.url,
+                                    os::to_utf8(dest)},
+                                   {"GIT_TERMINAL_PROMPT=0"}, on_line);
     std::error_code ec;
     if (code != 0) {
         fs::remove_all(dest, ec);

@@ -94,6 +94,11 @@ void reads_permissions() {
         assert(!denied.ok && !denied.fixable);
     }
     assert(!current_user().empty());
+    // Tiny starting buffer forces ERANGE retries in getgrgid_r.
+    if (const auto* g = getgrgid(getegid()); g && g->gr_name) {
+        assert(lookup_group_name(static_cast<unsigned int>(getegid()), 1) == g->gr_name);
+        assert(lookup_group_name(static_cast<unsigned int>(getegid()), 4) == g->gr_name);
+    }
     fs::remove_all(dir);
 }
 

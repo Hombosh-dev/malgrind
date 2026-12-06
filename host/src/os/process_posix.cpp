@@ -30,12 +30,22 @@ namespace malgrind::host::os {
 
 namespace {
 
-pid_t spawn(const std::vector<std::string>& argv, posix_spawn_file_actions_t* actions, char* const* envp = MALGRIND_ENVIRON) {
+pid_t spawn(const std::vector<std::string>& argv, posix_spawn_file_actions_t* actions,
+            char* const* envp = MALGRIND_ENVIRON, bool new_pgroup = false) {
     std::vector<char*> args;
     args.reserve(argv.size() + 1);
     for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
     args.push_back(nullptr);
     pid_t pid = -1;
+    if (new_pgroup) {
+        posix_spawnattr_t attr;
+        if (posix_spawnattr_init(&attr) != 0) return -1;
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+        posix_spawnattr_setpgroup(&attr, 0);
+        const int rc = posix_spawnp(&pid, args[0], actions, &attr, args.data(), envp);
+        posix_spawnattr_destroy(&attr);
+        return rc == 0 ? pid : -1;
+    }
     return posix_spawnp(&pid, args[0], actions, nullptr, args.data(), envp) == 0 ? pid : -1;
 }
 
@@ -64,19 +74,29 @@ struct SpawnedPipe {
 };
 
 std::optional<SpawnedPipe> spawn_merged_pipe(const std::vector<std::string>& argv,
-                                             const std::vector<std::string>& env_add) {
+                                             const std::vector<std::string>& env_add,
+                                             bool new_pgroup = false) {
     std::array<int, 2> fds{};
     if (argv.empty() || !make_cloexec_pipe(fds)) return std::nullopt;
-    // this process's environment, minus the names that env_add sets, plus env_add
+    std::vector<std::string> valid_add;
+    valid_add.reserve(env_add.size());
+    for (const auto& add : env_add) {
+        const auto eq = add.find('=');
+        if (eq != std::string::npos && eq > 0) valid_add.push_back(add);
+    }
+    // this process's environment, minus the names that env_add sets, plus valid env_add
     std::vector<std::string> env;
     for (char** e = MALGRIND_ENVIRON; e && *e; ++e) {
         const std::string_view entry = *e;
-        const bool replaced = std::ranges::any_of(env_add, [&](const std::string& add) {
-            return entry.substr(0, entry.find('=') + 1) == std::string_view(add).substr(0, add.find('=') + 1);
+        const auto entry_eq = entry.find('=');
+        if (entry_eq == std::string_view::npos) continue;
+        const std::string_view entry_key = entry.substr(0, entry_eq + 1);
+        const bool replaced = std::ranges::any_of(valid_add, [&](const std::string& add) {
+            return entry_key == std::string_view(add).substr(0, add.find('=') + 1);
         });
         if (!replaced) env.emplace_back(entry);
     }
-    env.insert(env.end(), env_add.begin(), env_add.end());
+    env.insert(env.end(), valid_add.begin(), valid_add.end());
     std::vector<char*> envp;
     envp.reserve(env.size() + 1);
     for (auto& e : env) envp.push_back(e.data());
@@ -89,7 +109,7 @@ std::optional<SpawnedPipe> spawn_merged_pipe(const std::vector<std::string>& arg
     posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
     posix_spawn_file_actions_addclose(&actions, fds[0]);
     posix_spawn_file_actions_addclose(&actions, fds[1]);
-    const pid_t pid = spawn(argv, &actions, envp.data());
+    const pid_t pid = spawn(argv, &actions, envp.data(), new_pgroup);
     posix_spawn_file_actions_destroy(&actions);
     close(fds[1]);
     if (pid <= 0) {
@@ -207,25 +227,46 @@ struct Child::Impl {
     }
 
     void kill() {
+        pid_t pgid = -1;
         {
             std::scoped_lock lock(mu);
             if (!try_reap_locked()) {
-                ::kill(pid, SIGTERM);
+                pgid = pid;
+                ::kill(-pgid, SIGTERM);
             }
         }
-        if (wait_for(200)) return;
-        {
-            std::scoped_lock lock(mu);
-            if (!try_reap_locked()) {
-                ::kill(pid, SIGKILL);
-                int status = 0;
-                pid_t r = 0;
-                do {
-                    r = ::waitpid(pid, &status, 0);
-                } while (r < 0 && errno == EINTR);
-                exited = true;
-                exit_code = (r == pid) ? decode_wait_status(status) : -1;
-                pid = -1;
+        if (pgid > 0) {
+            using clock = std::chrono::steady_clock;
+            const auto deadline = clock::now() + std::chrono::milliseconds(200);
+            auto step = std::chrono::milliseconds(1);
+            bool reaped = false;
+            for (;;) {
+                {
+                    std::scoped_lock lock(mu);
+                    reaped = try_reap_locked();
+                }
+                if (reaped) break;
+                const auto now = clock::now();
+                if (now >= deadline) break;
+                std::this_thread::sleep_for(std::min<clock::duration>(step, deadline - now));
+                step = std::min(step * 2, std::chrono::milliseconds(10));
+            }
+            if (!reaped) {
+                std::scoped_lock lock(mu);
+                if (!try_reap_locked()) {
+                    ::kill(-pgid, SIGKILL);
+                    int status = 0;
+                    pid_t r = 0;
+                    do {
+                        r = ::waitpid(pid, &status, 0);
+                    } while (r < 0 && errno == EINTR);
+                    exited = true;
+                    exit_code = (r == pid) ? decode_wait_status(status) : -1;
+                    pid = -1;
+                }
+            } else {
+                // Ensure any grandchildren still holding the pipe are also gone before joining the reader.
+                ::kill(-pgid, SIGKILL);
             }
         }
         join_reader();
@@ -240,7 +281,7 @@ Child::~Child() = default;
 
 std::optional<Child> Child::spawn(const std::vector<std::string>& argv, const std::vector<std::string>& env_add,
                                   std::function<void(std::string_view line)> on_line) {
-    auto spawned = spawn_merged_pipe(argv, env_add);
+    auto spawned = spawn_merged_pipe(argv, env_add, /*new_pgroup=*/true);
     if (!spawned) return std::nullopt;
     auto impl = std::make_unique<Impl>();
     impl->pid = spawned->pid;
@@ -262,13 +303,35 @@ int Child::wait() { return impl_ ? impl_->wait() : -1; }
 
 std::optional<fs::path> find_in_path(const std::string& name) {
     if (name.empty()) return std::nullopt;
-    const auto path = get_env("PATH");
-    if (!path) return std::nullopt;
     const auto bin = exe_name(name);
-    for (const auto& dir : split_path_list(*path)) {
+    auto check_dir = [&](const fs::path& dir) -> std::optional<fs::path> {
         const fs::path candidate = dir / bin;
         std::error_code ec;
         if (fs::is_regular_file(candidate, ec) && ::access(candidate.c_str(), X_OK) == 0) return candidate;
+        return std::nullopt;
+    };
+    if (const auto path = get_env("PATH")) {
+        for (const auto& dir : split_path_list(*path)) {
+            if (auto found = check_dir(dir)) return found;
+        }
+    }
+    if constexpr (kind() == Kind::MacOS) {
+        // GUI-launched macOS apps inherit a minimal PATH without Homebrew or python.org framework bins.
+        for (const fs::path& dir : {fs::path("/opt/homebrew/bin"), fs::path("/usr/local/bin")}) {
+            if (auto found = check_dir(dir)) return found;
+        }
+        std::error_code ec;
+        const fs::path py_versions("/Library/Frameworks/Python.framework/Versions");
+        if (fs::is_directory(py_versions, ec)) {
+            std::vector<fs::path> dirs;
+            for (const auto& entry : fs::directory_iterator(py_versions, ec)) {
+                if (entry.is_directory(ec)) dirs.push_back(entry.path() / "bin");
+            }
+            std::ranges::sort(dirs, std::greater<>{});
+            for (const auto& dir : dirs) {
+                if (auto found = check_dir(dir)) return found;
+            }
+        }
     }
     return std::nullopt;
 }
@@ -278,6 +341,7 @@ std::string capture(const std::vector<std::string>& argv) {
     if (argv.empty() || !make_cloexec_pipe(fds)) return {};
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
     posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addclose(&actions, fds[0]);

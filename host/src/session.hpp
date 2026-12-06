@@ -92,6 +92,9 @@ private:
     void ensure_memcheck();
     void setup_target(Arch arch, std::uint8_t ncores, std::uint32_t cpu_hz, std::uint16_t rate_hz,
                       std::uint32_t caps, std::uint8_t state, std::uint16_t agent_ver);
+    enum class TargetStream { Heap, Tasks, Allocs, Scan, Errors };
+    void bump_target_epoch();
+    [[nodiscard]] std::uint32_t normalize_target_ms(TargetStream stream, std::uint32_t raw_t_ms);
     bool send_command(const Command& cmd);
     void notice(std::string text) const;
     // Runs fn on the writer. A failing disk (full, run deleted) ends recording with a notice; the live view goes on.
@@ -106,7 +109,8 @@ private:
     std::optional<RunWriter> writer_; // only touched by the reader thread (and by replay before it returns)
     bool recording_ = true;
     std::uint64_t large_run_bytes_ = kLargeRunBytes;
-    std::uint16_t desired_rate_hz_ = 0;
+    std::atomic<std::uint16_t> desired_rate_hz_{0};
+    std::atomic<std::uint32_t> desired_analyses_{0};
     FrameReader reader_;
     HeapSeries heap_series_;
     TaskTable task_table_;
@@ -120,7 +124,12 @@ private:
     std::atomic<std::uint8_t> agent_state_{0};
     std::atomic<std::uint16_t> agent_ver_{0};
     std::atomic<bool> saw_hello_{false};
-    std::atomic<bool> auto_started_{false};
+    std::atomic<bool> want_sampling_{true};
+    std::atomic<bool> needs_start_{true};
+    std::optional<std::uint16_t> last_hello_seq_;
+    std::uint32_t target_epoch_ms_ = 0;
+    std::uint32_t max_adjusted_target_ms_ = 0;
+    std::optional<std::uint32_t> last_raw_target_ms_[5];
     std::atomic<bool> live_{false}, stop_{false};
     std::mutex source_mutex_;
     ByteSource* active_source_ = nullptr; // guarded by source_mutex_; source is owned by read_loop

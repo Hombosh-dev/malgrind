@@ -1,3 +1,14 @@
+if(MSVC)
+    # Link the static MSVC runtime (/MT in Release, /MTd in Debug) so the packaged Windows sidecar
+    # runs on clean Windows 10/11 machines without requiring the VC++ Redistributable DLLs.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    foreach(_malgrind_dep IN ITEMS malgrind_core malgrind_platform_cortexm)
+        if(TARGET ${_malgrind_dep})
+            set_property(TARGET ${_malgrind_dep} PROPERTY MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+        endif()
+    endforeach()
+endif()
+
 include(FetchContent)
 FetchContent_Declare(nlohmann_json URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(nlohmann_json)

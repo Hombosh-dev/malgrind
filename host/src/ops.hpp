@@ -93,7 +93,8 @@ void flash_agent(const Prepared& prepared, const std::filesystem::path& home, co
 
 // Writes the newest backup of the board on `port` back, byte for byte. Throws, naming the board, if there is no backup of it.
 void restore_flash(const std::filesystem::path& pio, const std::filesystem::path& home, const std::string& port,
-                   const std::filesystem::path& backup_dir, const LineFn& on_line);
+                   const std::filesystem::path& backup_dir, const LineFn& on_line,
+                   std::string_view family_hint = {});
 
 // One way to profile the board that is plugged in, and, when it is not possible, what is missing.
 struct Method {

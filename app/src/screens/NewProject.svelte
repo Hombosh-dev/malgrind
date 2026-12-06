@@ -79,7 +79,9 @@
 </script>
 
 <div class="page">
-  <TopBar title="New project" onBack={onCancel} backLabel="Cancel" />
+  <TopBar title="New project">
+    <button class="btn ghost small" type="button" onclick={onCancel} disabled={working}>Cancel</button>
+  </TopBar>
 
   <section>
     <label class="name">Project name <span class="muted">(optional: taken from the folder or repository)</span>
@@ -104,14 +106,14 @@
 
     <div class="card">
       <h2>No code, just a board</h2>
-      <p class="muted small">The firmware on the board stays as it is. You can attach to it if it runs the malgrind agent.</p>
+      <p class="muted small">The firmware on the board stays as it is. You can attach to it if it runs the malgrind agent, or sample it directly with a Debug Probe.</p>
       <div class="line">
         <button class="btn ghost" disabled={working} onclick={() => add({ source: 'none' })}>Continue without code</button>
         <button class="btn ghost" disabled={working} onclick={chooseElf}>I have its .elf...</button>
       </div>
     </div>
 
-    {#if working && lines.length > 0}<BuildLog {lines} busy={working} />{/if}
+    {#if lines.length > 0}<BuildLog {lines} busy={working} />{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </section>
 </div>

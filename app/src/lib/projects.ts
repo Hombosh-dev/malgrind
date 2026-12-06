@@ -13,10 +13,27 @@ export function classifyDrop(paths: string[]): Drop {
   return { kind: 'folder', path };
 }
 
+const GITHUB_PREFIX = 'https://github.com/';
+const OWNER_RE = /^[A-Za-z0-9-]+$/;
+const REPO_RE = /^[A-Za-z0-9._-]+$/;
+
 // The repository name of a link like https://github.com/owner/repo (also with .git or a trailing /), else null.
+// Kept in sync with `parse_github_url()` in host/src/github.cpp.
 export function parseGithub(text: string): string | null {
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/.exec(text.trim());
-  return m && !m[2].startsWith('.') && !m[2].includes('..') ? m[2] : null;
+  let s = text.trim();
+  if (!s.startsWith(GITHUB_PREFIX)) return null;
+  s = s.slice(GITHUB_PREFIX.length);
+  if (s.endsWith('/')) s = s.slice(0, -1);
+  if (s.endsWith('.git')) s = s.slice(0, -4);
+  const slash = s.indexOf('/');
+  if (slash < 0) return null;
+  const owner = s.slice(0, slash);
+  const repo = s.slice(slash + 1);
+  if (!owner || !repo || owner.length > 100 || repo.length > 100) return null;
+  if (!OWNER_RE.test(owner) || !REPO_RE.test(repo)) return null;
+  if (owner.startsWith('-') || owner.endsWith('-') || repo.startsWith('-')) return null;
+  if (repo.startsWith('.') || repo.includes('..')) return null;
+  return repo;
 }
 
 export function sourceLabel(project: Pick<ProjectMeta, 'source'>): string {

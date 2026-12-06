@@ -31,6 +31,15 @@ struct CfRef {
 struct IoObj {
     io_object_t obj = IO_OBJECT_NULL;
     explicit IoObj(io_object_t o = IO_OBJECT_NULL) noexcept : obj(o) {}
+    IoObj(IoObj&& other) noexcept : obj(other.obj) { other.obj = IO_OBJECT_NULL; }
+    IoObj& operator=(IoObj&& other) noexcept {
+        if (this != &other) {
+            if (obj != IO_OBJECT_NULL) IOObjectRelease(obj);
+            obj = other.obj;
+            other.obj = IO_OBJECT_NULL;
+        }
+        return *this;
+    }
     ~IoObj() {
         if (obj != IO_OBJECT_NULL) IOObjectRelease(obj);
     }
@@ -61,17 +70,31 @@ std::optional<std::uint32_t> cf_uint32(CFTypeRef ref) {
     return static_cast<std::uint32_t>(val);
 }
 
-std::optional<std::string> search_usb_string(io_service_t service, CFStringRef key) {
-    const CfRef prop(IORegistryEntrySearchCFProperty(
-        service, kIOServicePlane, key, kCFAllocatorDefault,
-        kIORegistryIterateRecursively | kIORegistryIterateParents));
+// Walk up the IOService plane to the nearest USB device node without continuing into parent hubs.
+IoObj find_usb_device(io_registry_entry_t service) {
+    io_registry_entry_t cur = service;
+    IOObjectRetain(cur);
+    for (int depth = 0; depth < 32; ++depth) {
+        if (IOObjectConformsTo(cur, "IOUSBHostDevice") || IOObjectConformsTo(cur, "IOUSBDevice")) {
+            return IoObj(cur);
+        }
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        const kern_return_t kr = IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent);
+        IOObjectRelease(cur);
+        if (kr != KERN_SUCCESS || parent == IO_OBJECT_NULL) return IoObj{};
+        cur = parent;
+    }
+    IOObjectRelease(cur);
+    return IoObj{};
+}
+
+std::optional<std::string> get_usb_string(io_registry_entry_t device, CFStringRef key) {
+    const CfRef prop(IORegistryEntryCreateCFProperty(device, key, kCFAllocatorDefault, 0));
     return cf_string(prop.ref);
 }
 
-std::optional<std::uint32_t> search_usb_uint32(io_service_t service, CFStringRef key) {
-    const CfRef prop(IORegistryEntrySearchCFProperty(
-        service, kIOServicePlane, key, kCFAllocatorDefault,
-        kIORegistryIterateRecursively | kIORegistryIterateParents));
+std::optional<std::uint32_t> get_usb_uint32(io_registry_entry_t device, CFStringRef key) {
+    const CfRef prop(IORegistryEntryCreateCFProperty(device, key, kCFAllocatorDefault, 0));
     return cf_uint32(prop.ref);
 }
 
@@ -96,14 +119,17 @@ std::vector<PortInfo> list_serial_ports() {
         const auto path = cf_string(callout_ref.ref);
         if (!path || !path->starts_with("/dev/cu.")) continue;
 
-        const auto vid = search_usb_uint32(service.obj, CFSTR("idVendor"));
-        if (!vid) continue; // skips Bluetooth and other non-USB serial services
+        const IoObj usb_dev = find_usb_device(service.obj);
+        if (usb_dev.obj == IO_OBJECT_NULL) continue; // skips Bluetooth and other non-USB serial services
 
-        const auto pid = search_usb_uint32(service.obj, CFSTR("idProduct"));
-        const auto serial = search_usb_string(service.obj, CFSTR("USB Serial Number"));
-        const auto product = search_usb_string(service.obj, CFSTR("USB Product Name"));
-        const auto manufacturer = search_usb_string(service.obj, CFSTR("USB Vendor Name"));
-        const auto location_id = search_usb_uint32(service.obj, CFSTR("locationID"));
+        const auto vid = get_usb_uint32(usb_dev.obj, CFSTR("idVendor"));
+        if (!vid) continue;
+
+        const auto pid = get_usb_uint32(usb_dev.obj, CFSTR("idProduct"));
+        const auto serial = get_usb_string(usb_dev.obj, CFSTR("USB Serial Number"));
+        const auto product = get_usb_string(usb_dev.obj, CFSTR("USB Product Name"));
+        const auto manufacturer = get_usb_string(usb_dev.obj, CFSTR("USB Vendor Name"));
+        const auto location_id = get_usb_uint32(usb_dev.obj, CFSTR("locationID"));
 
         UsbInfo usb;
         usb.vid = std::format("{:04x}", *vid & 0xffffu);
@@ -123,7 +149,9 @@ std::vector<PortInfo> list_serial_ports() {
         });
     }
 
-    std::ranges::sort(ports, {}, &PortInfo::name);
+    std::ranges::sort(ports, [](const PortInfo& a, const PortInfo& b) {
+        return natural_port_less(a.name, b.name);
+    });
     return ports;
 }
 

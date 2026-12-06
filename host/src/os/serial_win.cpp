@@ -1,9 +1,9 @@
 #include "os/serial.hpp"
+#include "os/ports.hpp"
 
 #include <windows.h>
 
 #include <algorithm>
-#include <cctype>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -57,28 +57,31 @@ std::string format_win_error(DWORD err) {
 OpenFailure failure_from_win_error(DWORD err) {
     switch (err) {
         case ERROR_ACCESS_DENIED:
-            // On Windows, opening a COM port already held by another process yields ERROR_ACCESS_DENIED.
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_BUSY:
+            // On Windows, opening a COM port already held by another process typically yields ERROR_ACCESS_DENIED
+            // (or ERROR_SHARING_VIOLATION / ERROR_BUSY depending on driver).
             return {OpenError::Busy, false, format_win_error(err)};
         case ERROR_FILE_NOT_FOUND:
         case ERROR_PATH_NOT_FOUND:
         case ERROR_DEVICE_NOT_CONNECTED:
         case ERROR_GEN_FAILURE:
+        case ERROR_BAD_UNIT:
+        case ERROR_NOT_READY:
+        case ERROR_OPERATION_ABORTED:
             return {OpenError::NotFound, true, format_win_error(err)};
         default:
             return {OpenError::Other, false, format_win_error(err)};
     }
 }
 
-bool is_bare_com_port(std::string_view path) noexcept {
-    if (path.size() < 4 || path.starts_with("\\\\")) return false;
-    const auto c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(path[0])));
-    const auto c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(path[1])));
-    const auto c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(path[2])));
-    if (c0 != 'c' || c1 != 'o' || c2 != 'm') return false;
-    for (std::size_t i = 3; i < path.size(); ++i) {
-        if (path[i] < '0' || path[i] > '9') return false;
+constexpr DWORD kWriteTimeoutMs = 5000;
+
+void close_valid(std::uintptr_t& handle, std::uintptr_t invalid) noexcept {
+    if (handle != invalid) {
+        ::CloseHandle(to_handle(handle));
+        handle = invalid;
     }
-    return true;
 }
 
 } // namespace
@@ -88,7 +91,7 @@ std::variant<SerialPort, OpenFailure> SerialPort::open(const std::string& path, 
         return OpenFailure{OpenError::BadBaud, false, "unsupported baud rate"};
     }
 
-    const std::string device_path = is_bare_com_port(path) ? ("\\\\.\\" + path) : path;
+    const std::string device_path = normalize_windows_com_path(path);
     const std::wstring wpath = utf8_to_wide(device_path);
     if (wpath.empty()) {
         return OpenFailure{OpenError::NotFound, true, "empty port path"};
@@ -100,7 +103,7 @@ std::variant<SerialPort, OpenFailure> SerialPort::open(const std::string& path, 
         0, // no sharing: exclusive open
         nullptr,
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_OVERLAPPED,
         nullptr);
     if (h == nullptr || h == INVALID_HANDLE_VALUE) {
         return failure_from_win_error(::GetLastError());
@@ -142,29 +145,62 @@ std::variant<SerialPort, OpenFailure> SerialPort::open(const std::string& path, 
         return failure_from_win_error(err);
     }
 
-    ::PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR);
-    return SerialPort(from_handle(h));
+    COMMTIMEOUTS init_timeouts{};
+    init_timeouts.ReadIntervalTimeout = MAXDWORD;
+    init_timeouts.ReadTotalTimeoutMultiplier = 0;
+    init_timeouts.ReadTotalTimeoutConstant = 0;
+    init_timeouts.WriteTotalTimeoutMultiplier = 0;
+    init_timeouts.WriteTotalTimeoutConstant = kWriteTimeoutMs;
+    if (!::SetCommTimeouts(h, &init_timeouts)) {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(h);
+        return failure_from_win_error(err);
+    }
+
+    const HANDLE read_ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!read_ev) {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(h);
+        return failure_from_win_error(err);
+    }
+    const HANDLE write_ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!write_ev) {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(read_ev);
+        ::CloseHandle(h);
+        return failure_from_win_error(err);
+    }
+
+    return SerialPort(from_handle(h), from_handle(read_ev), from_handle(write_ev));
 }
 
 SerialPort::SerialPort(SerialPort&& other) noexcept
     : handle_(std::exchange(other.handle_, kInvalidHandle)),
+      read_event_(std::exchange(other.read_event_, kInvalidHandle)),
+      write_event_(std::exchange(other.write_event_, kInvalidHandle)),
       last_timeout_ms_(std::exchange(other.last_timeout_ms_, -1)) {}
 
 SerialPort& SerialPort::operator=(SerialPort&& other) noexcept {
     if (this != &other) {
-        if (handle_ != kInvalidHandle) ::CloseHandle(to_handle(handle_));
+        close_valid(handle_, kInvalidHandle);
+        close_valid(read_event_, kInvalidHandle);
+        close_valid(write_event_, kInvalidHandle);
         handle_ = std::exchange(other.handle_, kInvalidHandle);
+        read_event_ = std::exchange(other.read_event_, kInvalidHandle);
+        write_event_ = std::exchange(other.write_event_, kInvalidHandle);
         last_timeout_ms_ = std::exchange(other.last_timeout_ms_, -1);
     }
     return *this;
 }
 
 SerialPort::~SerialPort() {
-    if (handle_ != kInvalidHandle) ::CloseHandle(to_handle(handle_));
+    close_valid(handle_, kInvalidHandle);
+    close_valid(read_event_, kInvalidHandle);
+    close_valid(write_event_, kInvalidHandle);
 }
 
 std::optional<std::size_t> SerialPort::read(std::span<std::uint8_t> out, int timeout_ms) {
-    if (handle_ == kInvalidHandle) return std::nullopt;
+    if (handle_ == kInvalidHandle || read_event_ == kInvalidHandle) return std::nullopt;
     if (out.empty()) return std::size_t{0};
 
     const HANDLE h = to_handle(handle_);
@@ -180,7 +216,7 @@ std::optional<std::size_t> SerialPort::read(std::span<std::uint8_t> out, int tim
             timeouts.ReadTotalTimeoutConstant = static_cast<DWORD>(clamped_ms);
         }
         timeouts.WriteTotalTimeoutMultiplier = 0;
-        timeouts.WriteTotalTimeoutConstant = 0;
+        timeouts.WriteTotalTimeoutConstant = kWriteTimeoutMs;
         if (!::SetCommTimeouts(h, &timeouts)) {
             return std::nullopt;
         }
@@ -189,23 +225,44 @@ std::optional<std::size_t> SerialPort::read(std::span<std::uint8_t> out, int tim
 
     const DWORD to_read = static_cast<DWORD>(
         (std::min)(out.size(), static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())));
+    const HANDLE read_ev = to_handle(read_event_);
+    ::ResetEvent(read_ev);
+    OVERLAPPED ov{};
+    ov.hEvent = read_ev;
     DWORD got = 0;
-    if (!::ReadFile(h, out.data(), to_read, &got, nullptr)) {
-        return std::nullopt;
+    if (!::ReadFile(h, out.data(), to_read, &got, &ov)) {
+        if (::GetLastError() != ERROR_IO_PENDING) {
+            return std::nullopt;
+        }
+        if (!::GetOverlappedResult(h, &ov, &got, TRUE)) {
+            return std::nullopt;
+        }
     }
     return static_cast<std::size_t>(got);
 }
 
 bool SerialPort::write(std::span<const std::uint8_t> data) {
-    if (handle_ == kInvalidHandle) return false;
+    if (handle_ == kInvalidHandle || write_event_ == kInvalidHandle) return false;
     if (data.empty()) return true;
 
     const HANDLE h = to_handle(handle_);
+    const HANDLE write_ev = to_handle(write_event_);
     while (!data.empty()) {
         const DWORD chunk = static_cast<DWORD>(
             (std::min)(data.size(), static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())));
+        ::ResetEvent(write_ev);
+        OVERLAPPED ov{};
+        ov.hEvent = write_ev;
         DWORD written = 0;
-        if (!::WriteFile(h, data.data(), chunk, &written, nullptr) || written == 0) {
+        if (!::WriteFile(h, data.data(), chunk, &written, &ov)) {
+            if (::GetLastError() != ERROR_IO_PENDING) {
+                return false;
+            }
+            if (!::GetOverlappedResult(h, &ov, &written, TRUE)) {
+                return false;
+            }
+        }
+        if (written == 0) {
             return false;
         }
         data = data.subspan(static_cast<std::size_t>(written));

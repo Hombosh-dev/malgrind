@@ -20,6 +20,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
+std::uint32_t saturating_add_u32(std::uint32_t a, std::uint32_t b) {
+    const std::uint64_t sum = static_cast<std::uint64_t>(a) + static_cast<std::uint64_t>(b);
+    return sum > 0xffffffffull ? 0xffffffffu : static_cast<std::uint32_t>(sum);
+}
+
 std::string large_run_notice(std::uint64_t threshold_bytes, std::uint64_t current_bytes) {
     if (threshold_bytes >= 1024ull * 1024) {
         return std::format("this run has reached {} MB on disk", current_bytes / (1024ull * 1024));
@@ -136,6 +141,22 @@ void Session::read_loop(std::unique_ptr<ByteSource> source) {
     }
 }
 
+void Session::bump_target_epoch() {
+    target_epoch_ms_ = max_adjusted_target_ms_;
+    for (auto& last : last_raw_target_ms_) last.reset();
+}
+
+std::uint32_t Session::normalize_target_ms(TargetStream stream, std::uint32_t raw_t_ms) {
+    auto& last = last_raw_target_ms_[static_cast<std::size_t>(stream)];
+    if (last && raw_t_ms < *last) {
+        bump_target_epoch();
+    }
+    last = raw_t_ms;
+    const std::uint32_t adjusted = saturating_add_u32(target_epoch_ms_, raw_t_ms);
+    max_adjusted_target_ms_ = std::max(max_adjusted_target_ms_, adjusted);
+    return adjusted;
+}
+
 void Session::on_bytes(std::span<const std::uint8_t> bytes, Aggregator::Ms t) {
     auto res = reader_.feed(bytes);
     if (!res.text.empty()) emit_({{"event", "log"}, {"text", std::move(res.text)}});
@@ -144,7 +165,11 @@ void Session::on_bytes(std::span<const std::uint8_t> bytes, Aggregator::Ms t) {
             [&](auto& m) {
                 using T = std::decay_t<decltype(m)>;
                 if constexpr (std::is_same_v<T, Hello>) {
-                    saw_hello_ = true;
+                    const bool hello_reset =
+                        saw_hello_.exchange(true) && last_hello_seq_ && m.seq < *last_hello_seq_;
+                    last_hello_seq_ = m.seq;
+                    if (hello_reset) bump_target_epoch();
+
                     const std::uint32_t merged_caps = m.caps | observed_caps_.load();
                     caps_.store(merged_caps);
                     agent_state_.store(m.state);
@@ -155,34 +180,45 @@ void Session::on_bytes(std::span<const std::uint8_t> bytes, Aggregator::Ms t) {
                         agg->set_target(m.arch, m.ncores, m.cpu_hz, m.rate_hz);
                         agg->set_agent_status(merged_caps, m.state);
                     }
-                    if (live_ && m.state == 0 && !auto_started_.exchange(true)) {
+                    if (m.state != 0) {
+                        needs_start_.store(true);
+                    } else if (live_ && want_sampling_.load() && needs_start_.exchange(false)) {
+                        const std::uint32_t default_analyses =
+                            m.caps & (kCapSamples | kCapHeap | kCapTasks | kCapAllocs | kCapErrors);
+                        const std::uint32_t wanted = desired_analyses_.load();
                         (void)send_command(
-                            Command{kCmdStart, desired_rate_hz_,
-                                    m.caps & (kCapSamples | kCapHeap | kCapTasks | kCapAllocs | kCapErrors)});
+                            Command{kCmdStart, desired_rate_hz_.load(), wanted != 0 ? wanted : default_analyses});
                     }
                 } else if constexpr (std::is_same_v<T, HeapStats>) {
+                    m.t_ms = normalize_target_ms(TargetStream::Heap, m.t_ms);
                     observed_caps_.fetch_or(kCapHeap);
                     const std::uint32_t updated_caps = caps_.fetch_or(kCapHeap) | kCapHeap;
                     heap_series_.add(std::move(m));
                     if (auto* agg = ready_.load()) agg->set_agent_status(updated_caps, agent_state_.load());
                 } else if constexpr (std::is_same_v<T, TaskStats>) {
+                    m.t_ms = normalize_target_ms(TargetStream::Tasks, m.t_ms);
                     observed_caps_.fetch_or(kCapTasks);
                     const std::uint32_t updated_caps = caps_.fetch_or(kCapTasks) | kCapTasks;
                     task_table_.add(std::move(m));
                     if (auto* agg = ready_.load()) agg->set_agent_status(updated_caps, agent_state_.load());
                 } else if constexpr (std::is_same_v<T, AllocBatch>) {
+                    for (auto& rec : m.records) {
+                        rec.t_ms = normalize_target_ms(TargetStream::Allocs, rec.t_ms);
+                    }
                     observed_caps_.fetch_or(kCapAllocs);
                     const std::uint32_t updated_caps = caps_.fetch_or(kCapAllocs) | kCapAllocs;
                     ensure_memcheck();
                     memcheck_->add_allocs(m);
                     if (auto* agg = ready_.load()) agg->set_agent_status(updated_caps, agent_state_.load());
                 } else if constexpr (std::is_same_v<T, LeakScanPart>) {
+                    m.t_ms = normalize_target_ms(TargetStream::Scan, m.t_ms);
                     observed_caps_.fetch_or(kCapAllocs);
                     const std::uint32_t updated_caps = caps_.fetch_or(kCapAllocs) | kCapAllocs;
                     ensure_memcheck();
                     memcheck_->add_scan(m);
                     if (auto* agg = ready_.load()) agg->set_agent_status(updated_caps, agent_state_.load());
                 } else if constexpr (std::is_same_v<T, AgentError>) {
+                    m.t_ms = normalize_target_ms(TargetStream::Errors, m.t_ms);
                     observed_caps_.fetch_or(kCapErrors);
                     const std::uint32_t updated_caps = caps_.fetch_or(kCapErrors) | kCapErrors;
                     ensure_memcheck();
@@ -193,6 +229,7 @@ void Session::on_bytes(std::span<const std::uint8_t> bytes, Aggregator::Ms t) {
             msg);
     }
     for (auto& frame : res.frames) {
+        needs_start_.store(true);
         observed_caps_.fetch_or(kCapSamples);
         const std::uint32_t updated_caps = caps_.fetch_or(kCapSamples) | kCapSamples;
         if (!saw_hello_) agent_state_.store(1);
@@ -225,7 +262,7 @@ void Session::setup_target(Arch arch, std::uint8_t ncores, std::uint32_t cpu_hz,
     if (elf.empty()) {
         notice(std::format("no {} firmware ELF found: functions show as raw addresses", arch_name(arch)));
     }
-    const auto tool = find_addr2line(arch);
+    const auto tool = find_addr2line(arch, home_);
     if (!elf.empty() && tool.empty())
         notice(std::format("no addr2line found for {}: functions show as raw addresses", arch_name(arch)));
     std::vector<ExtraElf> extras;
@@ -270,7 +307,10 @@ bool Session::send_command(const Command& cmd) {
 }
 
 bool Session::agent_start(std::uint16_t rate_hz, std::uint32_t analyses) {
-    auto_started_ = true;
+    desired_rate_hz_.store(rate_hz);
+    desired_analyses_.store(analyses);
+    want_sampling_.store(true);
+    needs_start_.store(false);
     return send_command(Command{kCmdStart, rate_hz, analyses});
 }
 
@@ -279,7 +319,8 @@ bool Session::agent_scan() {
 }
 
 bool Session::agent_stop() {
-    auto_started_ = true;
+    want_sampling_.store(false);
+    needs_start_.store(false);
     return send_command(Command{kCmdStop, 0, 0});
 }
 

@@ -61,7 +61,9 @@ std::vector<PortInfo> list_serial_ports_linux(const fs::path& dev_root, const fs
             usb_info_for_tty(name, sys_root),
         });
     }
-    std::ranges::sort(ports, {}, &PortInfo::name);
+    std::ranges::sort(ports, [](const PortInfo& a, const PortInfo& b) {
+        return natural_port_less(a.name, b.name);
+    });
     return ports;
 }
 

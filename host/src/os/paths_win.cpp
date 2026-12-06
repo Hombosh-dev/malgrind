@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <shlobj.h>
 
 #include <cstdlib>
@@ -111,6 +112,30 @@ std::string current_user() {
 std::string to_utf8(const fs::path& p) { return wide_to_utf8(p.native()); }
 
 fs::path from_utf8(std::string_view s) { return fs::path(utf8_to_wide(s)); }
+
+std::vector<std::string> utf8_argv(int argc, char** argv) {
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc > 0) {
+        std::vector<std::string> out;
+        out.reserve(static_cast<std::size_t>(wargc));
+        for (int i = 0; i < wargc; ++i) {
+            out.push_back(wide_to_utf8(wargv[i] ? std::wstring_view(wargv[i]) : std::wstring_view{}));
+        }
+        LocalFree(wargv);
+        return out;
+    }
+    if (wargv) LocalFree(wargv);
+
+    std::vector<std::string> out;
+    if (argc > 0 && argv) {
+        out.reserve(static_cast<std::size_t>(argc));
+        for (int i = 0; i < argc; ++i) {
+            out.emplace_back(argv[i] ? argv[i] : "");
+        }
+    }
+    return out;
+}
 
 std::tm utc_tm(std::time_t t) {
     std::tm tm{};

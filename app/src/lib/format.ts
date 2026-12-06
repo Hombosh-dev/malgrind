@@ -46,7 +46,7 @@ export function formatWhen(iso: string): string {
 
 // Last folder of a path, for naming runs after their project.
 export function baseName(path: string): string {
-  return path.replace(/\/+$/, '').split('/').pop() ?? '';
+  return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
 }
 
 export function defaultRunName(project: string, now = new Date()): string {

@@ -5,6 +5,7 @@
 #include "os/paths.hpp"
 #include "session.hpp"
 #include "store.hpp"
+#include "symbols.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -289,6 +291,32 @@ void empty_runs_and_missing_runs() {
     fs::remove_all(root);
 }
 
+void diff_and_addr2line_accept_custom_home() {
+    const auto root = fresh_root("malgrind_diff_home");
+    const auto fake_home = root / "home";
+    const auto tc_bin = fake_home / ".platformio" / "packages" / "toolchain-arm" / "bin";
+    fs::create_directories(tc_bin);
+    // Create a directory with the same name in an earlier toolchain dir to verify is_regular_file filtering.
+    const auto bad_bin = fake_home / ".platformio" / "packages" / "toolchain-aaa" / "bin";
+    fs::create_directories(bad_bin / os::exe_name("arm-none-eabi-addr2line"));
+    const auto real_tool = tc_bin / os::exe_name("arm-none-eabi-addr2line");
+    std::ofstream(real_tool) << "stub";
+
+    const auto found = find_addr2line(Arch::ArmV7M, fake_home);
+    assert(!found.empty() && fs::is_regular_file(found));
+    // If arm-none-eabi-addr2line is not on system PATH, it must resolve to our fake_home toolchain file.
+    if (found.parent_path() == tc_bin) {
+        assert(found == real_tool);
+    }
+
+    RunStore store(root / "runs");
+    const auto id_a = create_run(store, "a", 1, {{0, {0x30000, 0x10001}, 3}});
+    const auto id_b = create_run(store, "b", 1, {{0, {0x30000, 0x10001}, 5}});
+    const auto d = diff_runs(store, id_a, id_b, std::nullopt, fake_home);
+    assert(d["total_a"] == 3 && d["total_b"] == 5);
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -297,5 +325,6 @@ int main() {
     sort_tie_breakers_for_functions_and_tree();
     recursion_does_not_double_count_incl_pct();
     empty_runs_and_missing_runs();
+    diff_and_addr2line_accept_custom_home();
     std::puts("diff ok");
 }

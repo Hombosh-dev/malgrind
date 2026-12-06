@@ -49,8 +49,9 @@ FnPair& fn_entry(std::map<std::string, FnPair, std::less<>>& functions, std::str
     return functions.emplace(std::string(name), FnPair{}).first->second;
 }
 
-std::vector<NamedStack> replay_stacks(const RunStore& store, std::string_view id, std::optional<unsigned> core) {
-    const auto session = Session::replay(store, id, [](const nlohmann::json&) {});
+std::vector<NamedStack> replay_stacks(const RunStore& store, std::string_view id, std::optional<unsigned> core,
+                                      const std::filesystem::path& home) {
+    const auto session = Session::replay(store, id, [](const nlohmann::json&) {}, home);
     if (!session) throw std::runtime_error("no such run: " + std::string(id));
     return session->named_stacks(core);
 }
@@ -104,14 +105,14 @@ nlohmann::json tree_to_json(DiffNode& node) {
 } // namespace
 
 nlohmann::json diff_runs(const RunStore& store, std::string_view id_a, std::string_view id_b,
-                         std::optional<unsigned> core) {
+                         std::optional<unsigned> core, std::filesystem::path home) {
     const auto meta_a = store.get(id_a);
     if (!meta_a) throw std::runtime_error("no such run: " + std::string(id_a));
     const auto meta_b = store.get(id_b);
     if (!meta_b) throw std::runtime_error("no such run: " + std::string(id_b));
 
-    const auto stacks_a = replay_stacks(store, id_a, core);
-    const auto stacks_b = replay_stacks(store, id_b, core);
+    const auto stacks_a = replay_stacks(store, id_a, core, home);
+    const auto stacks_b = replay_stacks(store, id_b, core, home);
 
     std::uint64_t total_a = 0;
     std::uint64_t total_b = 0;

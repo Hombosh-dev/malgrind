@@ -40,6 +40,16 @@ void utf8_roundtrip_checks() {
     const std::string sample = "\xd0\xbf\xd1\x80\xd0\xbe\xd1\x94\xd0\xba\xd1\x82/\xc3\xbc";
     assert(os::to_utf8(os::from_utf8(sample)) == sample);
     assert(os::to_utf8(os::from_utf8("")).empty());
+
+    if constexpr (os::kind() != os::Kind::Windows) {
+        char a0[] = "malgrind";
+        char a1[] = "hello world";
+        char a2[] = "\xd0\xbf\xd1\x80\xd0\xbe\xd1\x94\xd0\xba\xd1\x82";
+        char* argv[] = {a0, a1, a2};
+        assert((os::utf8_argv(3, argv) == std::vector<std::string>{"malgrind", "hello world", a2}));
+        assert(os::utf8_argv(0, argv).empty());
+        assert(os::utf8_argv(2, nullptr).empty());
+    }
 }
 
 void env_and_user_data_dir_checks() {
@@ -71,6 +81,12 @@ void safe_projects_root_checks() {
            fs::path("/home/u/.local/share/malgrind/projects"));
     assert(os::safe_projects_root_for(os::Kind::MacOS, "/Users/u/Library/Application Support", "/Users/u", "C:") ==
            fs::path("/Users/u/.malgrind/projects"));
+    assert(os::safe_projects_root_for(os::Kind::MacOS, "/Users/Ivan Petrenko/Library/Application Support",
+                                      "/Users/Ivan Petrenko", "C:") ==
+           fs::path("/Users/Shared/.malgrind/projects"));
+    assert(os::safe_projects_root_for(os::Kind::MacOS, "/Users/\xd0\x86\xd0\xb2\xd0\xb0\xd0\xbd/Library/Application Support",
+                                      "/Users/\xd0\x86\xd0\xb2\xd0\xb0\xd0\xbd", "C:") ==
+           fs::path("/Users/Shared/.malgrind/projects"));
 
     const auto win_ascii = os::from_utf8("C:\\Users\\Alice\\AppData\\Local");
     assert(os::safe_projects_root_for(os::Kind::Windows, win_ascii, {}, "C:") == win_ascii / "malgrind/projects");

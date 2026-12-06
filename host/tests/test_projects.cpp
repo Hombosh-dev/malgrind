@@ -92,7 +92,35 @@ void elf_is_copied() {
     assert(p.elf == root / "p" / p.id / "firmware.elf" && fs::file_size(p.elf) == 4);
     fs::remove(root / "in.elf"); // the project keeps its own copy
     assert(store.get(p.id)->elf == p.elf && fs::exists(p.elf));
-    assert(store.create({.name = "no elf"}, root / "missing.elf").elf.empty()); // an unreadable file leaves it empty
+
+    // Missing/unreadable ELF must throw instead of silently swallowing the copy error, and leave no orphan project.
+    bool threw = false;
+    try {
+        (void)store.create({.name = "no elf"}, root / "missing.elf");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw);
+    assert(store.list().size() == 1);
+    fs::remove_all(root);
+}
+
+void write_project_checks_stream_before_rename() {
+    const auto root = fresh("malgrind_projects_f");
+    ProjectStore store(root / "p");
+    const auto p = store.create({.name = "orig", .origin = Origin::None});
+    const auto dir = root / "p" / p.id;
+    // Block project.json.tmp by creating a directory at that path so writing fails before rename.
+    fs::create_directory(dir / "project.json.tmp");
+    bool threw = false;
+    try {
+        (void)store.update(p.id, {.name = "broken"});
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw);
+    // Original project.json must remain intact.
+    assert(store.get(p.id) && store.get(p.id)->name == "orig");
     fs::remove_all(root);
 }
 
@@ -104,5 +132,6 @@ int main() {
     ids_are_never_paths();
     remove_keeps_the_users_folder();
     elf_is_copied();
+    write_project_checks_stream_before_rename();
     std::puts("projects ok");
 }

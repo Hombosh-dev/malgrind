@@ -4,8 +4,8 @@
 #include "os/process.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
+#include <cerrno>
 #include <format>
 #include <grp.h>
 #include <sys/stat.h>
@@ -32,15 +32,25 @@ exit $ok)";
 
 bool can_grant_access() { return find_in_path("pkexec").has_value(); }
 
+std::string lookup_group_name(unsigned int gid, std::size_t initial_buf_size) {
+    constexpr std::size_t kMaxBufSize = 1024 * 1024;
+    std::vector<char> buf(std::clamp<std::size_t>(initial_buf_size, 1, kMaxBufSize));
+    group grp{};
+    group* found = nullptr;
+    for (;;) {
+        const int rc = getgrgid_r(static_cast<gid_t>(gid), &grp, buf.data(), buf.size(), &found);
+        if (rc == 0) return (found && grp.gr_name) ? std::string(grp.gr_name) : std::string{};
+        if (rc != ERANGE || buf.size() >= kMaxBufSize) return {};
+        buf.resize(std::min(buf.size() * 2, kMaxBufSize));
+    }
+}
+
 PortAccess port_access(const std::string& path) {
     PortAccess result;
     result.ok = ::access(path.c_str(), R_OK | W_OK) == 0;
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return result;
-    std::array<char, 1024> buf{};
-    group grp{};
-    group* found = nullptr;
-    if (getgrgid_r(st.st_gid, &grp, buf.data(), buf.size(), &found) == 0 && found) result.group = grp.gr_name;
+    result.group = lookup_group_name(static_cast<unsigned int>(st.st_gid));
     std::vector<gid_t> groups(static_cast<std::size_t>(std::max(getgroups(0, nullptr), 0)));
     const int n = getgroups(static_cast<int>(groups.size()), groups.data());
     result.in_group = st.st_gid == getegid() || (n > 0 && std::find(groups.begin(), groups.begin() + n, st.st_gid) != groups.begin() + n);

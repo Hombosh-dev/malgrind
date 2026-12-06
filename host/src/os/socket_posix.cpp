@@ -1,5 +1,6 @@
 #include "os/socket.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <utility>
 
@@ -40,11 +42,17 @@ void set_nosigpipe(int fd) noexcept {
 #endif
 }
 
+void set_send_timeout(int fd) noexcept {
+    const timeval tv{5, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 int poll_single(int fd, short events, int timeout_ms, short* revents_out = nullptr) {
     using clock = std::chrono::steady_clock;
-    const bool has_deadline = timeout_ms > 0;
-    const auto deadline = has_deadline ? clock::now() + std::chrono::milliseconds(timeout_ms) : clock::time_point{};
-    int remaining = timeout_ms;
+    const int clamped_ms = std::max(0, timeout_ms);
+    const bool has_deadline = clamped_ms > 0;
+    const auto deadline = has_deadline ? clock::now() + std::chrono::milliseconds(clamped_ms) : clock::time_point{};
+    int remaining = clamped_ms;
 
     for (;;) {
         pollfd pfd{fd, events, 0};
@@ -102,6 +110,7 @@ std::optional<TcpStream> TcpStream::connect_loopback(std::uint16_t port, int tim
 #endif
     if (fd < 0) return std::nullopt;
     set_nosigpipe(fd);
+    set_send_timeout(fd);
 
     const int orig_flags = ::fcntl(fd, F_GETFL, 0);
     if (orig_flags < 0 || ::fcntl(fd, F_SETFL, orig_flags | O_NONBLOCK) != 0) {
@@ -237,10 +246,16 @@ std::optional<TcpStream> TcpListener::accept(int timeout_ms) {
     if (revents & (POLLERR | POLLHUP | POLLNVAL)) return std::nullopt;
     if (!(revents & POLLIN)) return std::nullopt;
 
+#ifdef __linux__
+    const int client = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (client < 0) return std::nullopt;
+#else
     const int client = ::accept(fd, nullptr, nullptr);
     if (client < 0) return std::nullopt;
     set_cloexec(client);
+#endif
     set_nosigpipe(client);
+    set_send_timeout(client);
     return TcpStream(from_fd(client));
 }
 

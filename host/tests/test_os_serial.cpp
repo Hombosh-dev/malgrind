@@ -24,7 +24,9 @@
 
 #ifndef _WIN32
 #include "pty.hpp"
+#include <fcntl.h>
 #include <sys/select.h>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -242,8 +244,17 @@ void exclusive_open_returns_busy() {
         return;
     }
     Pty pty;
+    // Open an unlocked probe fd first to inspect termios flags (HUPCL must be cleared by SerialPort::open).
+    const int probe_fd = ::open(pty.slave.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    assert(probe_fd >= 0);
+
     auto first = os::SerialPort::open(pty.slave, 921600);
     assert(std::holds_alternative<os::SerialPort>(first));
+
+    termios tty{};
+    assert(::tcgetattr(probe_fd, &tty) == 0);
+    assert((tty.c_cflag & HUPCL) == 0);
+    ::close(probe_fd);
 
     auto second = os::SerialPort::open(pty.slave, 921600);
     assert(std::holds_alternative<os::OpenFailure>(second));

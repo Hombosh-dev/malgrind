@@ -60,7 +60,12 @@ fs::path executable_path() {
     _NSGetExecutablePath(nullptr, &size);
     if (size == 0) return {};
     std::vector<char> buf(size);
-    if (_NSGetExecutablePath(buf.data(), &size) == 0) return fs::path(buf.data());
+    if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+        std::error_code ec;
+        const auto raw = fs::path(buf.data());
+        const auto canon = fs::weakly_canonical(raw, ec);
+        return ec ? raw : canon;
+    }
     return {};
 #else
     std::error_code ec;
@@ -84,6 +89,16 @@ std::string current_user() {
 std::string to_utf8(const fs::path& p) { return p.string(); }
 
 fs::path from_utf8(std::string_view s) { return fs::path(s); }
+
+std::vector<std::string> utf8_argv(int argc, char** argv) {
+    if (argc <= 0 || !argv) return {};
+    std::vector<std::string> out;
+    out.reserve(static_cast<std::size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        out.emplace_back(argv[i] ? argv[i] : "");
+    }
+    return out;
+}
 
 std::tm utc_tm(std::time_t t) {
     std::tm tm{};

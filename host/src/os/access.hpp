@@ -6,6 +6,7 @@
 
 #include "pio.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -19,6 +20,7 @@ struct PortAccess {
 };
 
 [[nodiscard]] PortAccess port_access(const std::string& path);
+[[nodiscard]] std::string lookup_group_name(unsigned int gid, std::size_t initial_buf_size = 1024);
 [[nodiscard]] bool can_grant_access();                 // Linux && pkexec found
 [[nodiscard]] std::optional<Invocation> grant_access_command(const std::string& path, const std::string& user,
                                                              const std::string& group);   // Linux only, else nullopt

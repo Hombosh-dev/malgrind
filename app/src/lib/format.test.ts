@@ -25,7 +25,15 @@ describe('format', () => {
   });
   it('names runs after the project folder', () => {
     expect(baseName('/home/me/water-sim/')).toBe('water-sim');
+    expect(baseName('/home/me/water-sim///')).toBe('water-sim');
+    expect(baseName('C:\\Users\\me\\water-sim\\')).toBe('water-sim');
+    expect(baseName('C:\\Users\\me\\water-sim\\\\')).toBe('water-sim');
+    expect(baseName('C:/Users/me\\water-sim/\\')).toBe('water-sim');
+    expect(baseName('water-sim')).toBe('water-sim');
+    expect(baseName('/')).toBe('');
+    expect(baseName('\\\\')).toBe('');
     expect(defaultRunName('/home/me/water-sim').startsWith('water-sim ')).toBe(true);
+    expect(defaultRunName('C:\\Users\\me\\water-sim\\').startsWith('water-sim ')).toBe(true);
     expect(defaultRunName('').startsWith('board ')).toBe(true);
   });
   it('formats run stats with null or missing overhead without null% or NaN%', () => {
