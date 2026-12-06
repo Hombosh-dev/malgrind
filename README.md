@@ -13,10 +13,10 @@ run comparison, export, and a history of runs you can reopen, rewind, annotate, 
 
 ```
  your MCU + agent                           malgrind-cli (C++20 engine)                       malgrind (app)
- timer ISR / hooks -> unwind ->  UART       decode v1/v2 frames + CRC -> addr2line ->       Tauri window,
+ timer ISR / hooks -> unwind ->  UART/USB   decode v1/v2 frames + CRC -> addr2line ->       Tauri window,
  aggregate stacks, heap, tasks --------->   aggregate, series, memcheck, diff, export ----> TypeScript UI:
  & alloc events on the chip   <---------    build/flash via PlatformIO, device store  JSON  flamegraph, functions,
-                               (921600)                                               lines memory, tasks, memcheck, diff
+                               (configurable)                                         lines memory, tasks, memcheck, diff
 ```
 
 - The **agent** is a small piece of C++ in your firmware. malgrind adds it **at build time**; your source files are never
@@ -88,11 +88,15 @@ A **project** is what you profile. Its source code is optional, so a board whose
   - **Debug probe**: profile flat PCs over OpenOCD (DWT PCSR on Cortex-M3+ or halt/`reg pc`/resume) without modifying firmware (`probe_run`).
   A card that is not possible says what is missing (for example `"this project has no source code"` or `"choose the chip target config for OpenOCD"`).
 - **Run settings, before every run:** choosing Attach, Build & flash, or Debug probe opens a panel with what malgrind detected, all editable:
-  the **Project name**, **Run name**, PlatformIO **Environment**, **Sampling rate** (default 997 Hz per core), **Firmware ELF**
-  (function names), **OpenOCD target config** (in Debug probe mode, with dynamic suggestions from the active family plus custom `target/*.cfg`),
+  the **Project name**, **Run name**, PlatformIO **Environment**, **Sampling rate** (default 997 Hz per core), **Telemetry**
+  (per-family transport such as `UART0`/`UART1`/`UART2`/`USB-Serial-JTAG` on ESP32, `auto`/`USART1..6`/`LPUART1` on STM32,
+  `USB-CDC`/`UART0`/`UART1` on RP2040; baud rate; custom TX/RX pins where supported; and an optional separate host telemetry serial
+  port when flashing over one port and streaming telemetry over another), **Firmware ELF** (function names), **OpenOCD target config**
+  (in Debug probe mode, with dynamic suggestions from the active family plus custom `target/*.cfg`),
   **Extra pio arguments**, and **Extra build flags** (`-D...`). When the target family supports it
-  (`caps.memcheck`, such as ESP32), *Build & flash* also offers **`Check memory errors (slower, more RAM)`** (`RunSettings.check_memory`,
-  which builds with `CONFIG_MALGRIND_MEMCHECK=y` and `agent/esp32/sdkconfig.memcheck`). Under *Advanced* are the two exact
+  (`caps.memcheck`: ESP32, STM32, and RP2040), *Build & flash* also offers **`Check memory errors (slower, more RAM)`**
+  (`RunSettings.check_memory`, which builds ESP32 with `CONFIG_MALGRIND_MEMCHECK=y` + `agent/esp32/sdkconfig.memcheck`, or
+  STM32/RP2040 with `MALGRIND_MEMCHECK=1`). Under *Advanced* are the two exact
   commands (build, then upload after backup); typing in one replaces the detected line (no shell is used: the line is split into
   words and run as it is, with the agent's environment kept). The panel starts from what the project used last time, *Reset to
   detected* brings the detected values back, and each run keeps the settings it was made with (**Settings** button in the run header).
@@ -121,18 +125,24 @@ The sidebar switches between views (depending on agent capabilities) alongside *
 - **Tasks** *(when the agent reports `kCapTasks`)*: sortable FreeRTOS task table showing **CPU %**, **Priority**, **Core**,
   **State**, and **Min stack free**, highlighting rows with `< 256 B` remaining stack watermark (`[!]`).
 - **Memcheck** *(when built with `Check memory errors` / `kCapAllocs | kCapErrors`)*:
-  - **Leaks** found like valgrind does: every 5 s the agent scans its own RAM (`.data`, `.bss` and the task stacks are the
-    roots; the internal heap is the set of blocks) and sends the blocks no pointer reaches. They are grouped by symbolized
-    allocation stack and classed **`Definitely lost`** (nothing points at it), **`Indirectly lost`** (only lost blocks point at
+  - **Leaks** found like valgrind does: every 5 s the agent scans its RAM (`.data`, `.bss`, external `.bss`/`.noinit` when
+    enabled on PSRAM targets, and task/thread stacks are the roots; internal SRAM and optional external PSRAM heaps are
+    walked separately) and sends blocks no pointer reaches, along with region bounds and microsecond scan duration
+    (`kKindScanMeta`). Rows show a region badge (`internal` / `external` / `iram`), scan time (`took X.X ms`), and
+    truncation count if more than 1024 blocks are lost; they are grouped by symbolized
+    allocation stack and region and classed **`Definitely lost`** (nothing points at it), **`Indirectly lost`** (only lost blocks point at
     it) or **`Possibly lost`** (only a pointer into the middle of the block was found). A leak is listed once two scans in a
     row agree, so a pointer that is only in a register for an instant is no leak. Blocks that are still reachable are not leaks:
     they are summed in the scan line. Allocations from before profiling started have no stack and are only counted.
-    Allocator frames (`malloc`, `heap_caps_*`) are cut from the stacks, so the location is your code. Limits: dead stack
-    slots can keep a block reachable (a missed leak, never a false one); only the internal heap is scanned, not PSRAM.
-    `firmware/esp32_leaks/` leaks on purpose (and keeps some memory that must not show up): its header lists the expected rows.
+    Allocator frames (`malloc`, `_malloc_r`, `heap_caps_*`) are cut from the stacks, so the location is your code. On
+    Cortex-M, leak scans run strictly in thread context (`!in_isr()`), never inside `SysTick_Handler`. Limits: dead stack
+    slots can keep a block reachable (a missed leak, never a false one); `core/src/leakscan.cpp` uses a 2-band disjoint range
+    filter and 256 B stack bitset filter (4.7x–6.3x faster on the host microbenchmark; see `docs/memcheck-bench.md`).
+    `firmware/esp32_leaks/` includes leak verification and 100 / 1k / 5k-PSRAM benchmark environments.
     **Scan now** asks the agent for a scan at once.
   - **Errors** list showing allocation failures (`alloc_failed` with requested size and stack), periodic heap corruption
-    (`heap_corrupt` from `heap_caps_check_integrity_all(false)`), and `stack_overflow` wire events if emitted by a target port.
+    (`heap_corrupt`; internal heap checked every 1 s and external PSRAM checked every 15 s on ESP32 to avoid comprehensive-poisoning stalls),
+    and `stack_overflow` wire events if emitted by a target port.
   - **Dropped events banner:** if target ring buffers overflow during a burst, `kErrEventsDropped` reports the dropped event
     count so incomplete tracking is never silent.
 
@@ -184,7 +194,8 @@ Everything is detected, and each choice is printed. Runs go into the same histor
 | firmware ELF (function names) | the agent build, else the newest `.pio/build/*/firmware.elf` or `build/*.elf` matching the chip | `--elf` |
 | viewer port | 8000, or the next free one | `--http-port` |
 
-Also `--name`, `--no-open`, `--folded FILE` (folded stacks for `flamegraph.pl` / Speedscope), `--data-dir`, `--agent-dir`.
+Also `--name`, `--no-open`, `--folded FILE` (folded stacks for `flamegraph.pl` / Speedscope), `--data-dir`, `--agent-dir`,
+`--baud`, `--transport`, `--tx-pin`, `--rx-pin`, and `--telemetry-device` (`--telemetry-port`).
 
 ## Status
 
@@ -192,18 +203,18 @@ Also `--name`, `--no-open`, `--folded FILE` (folded stacks for `flamegraph.pl` /
 
 | Platform | Automated Build & Tests | Packaging & Smoke Test | Manual App + Hardware Verification | Notes |
 |---|---|---|---|---|
-| **Linux** (`x86_64`, Ubuntu 24.04+) | **Verified locally** (`29/29` CTest suites, `80/80` UI Vitest tests + `svelte-check`, `tsc`, portability / C++-share / sidecar script tests pass) | **Configured** (`.deb` in `release.yml`, `targets: "all"` in `tauri.conf.json`) | **Partial** (0.4.0 baseline verified on ESP32-D0WD-V3; `devices`/`families` refactor, drag-and-drop, real `pkexec`, "Flash this board" click, Agent v2/Memcheck, OpenOCD hardware rate check, and STM32/RP2040 board tests remain open) | Tested locally and in CI (`ubuntu-latest`). |
-| **macOS** (`aarch64`, macOS 13.3+) | **Verified in CI** (`macos-latest` in `.github/workflows/ci.yml`) | **Configured in CI** (`.dmg` in `release.yml`, ad-hoc signed) | **Not yet run** | IOKit port/USB enumeration (`ports_macos.cpp`, `usb_macos.cpp`) and `IOSSIOSPEED` await Mac hardware testing. |
-| **Windows** (`x86_64`, Windows 10 1809+ / 11) | **Verified in CI** (`windows-latest` in `.github/workflows/ci.yml`) | **Configured in CI** (`.exe` NSIS + WebView2 `downloadBootstrapper` in `release.yml`) | **Not yet run** | `COM10+`, non-ASCII/space profile fallback (`C:\.malgrind\projects`), handle isolation (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), and ESP32 flow await Windows runs. |
+| **Linux** (`x86_64`, Ubuntu 24.04+) | **Verified locally** (`30/30` CTest suites, `tsc --noEmit`, `24/24` script tests, portability / C++-share checks pass; Vitest & `svelte-check` run in CI on Node 22) | **Configured** (`.deb` in `release.yml`, `targets: "all"` in `tauri.conf.json`) | **Partial** (0.4.0 baseline verified on ESP32-D0WD-V3; scenarios & checklists in `docs/test-scenarios.md` and `docs/hw-checklists/stm32-rp2040.md` await lab runs) | Tested locally and in CI (`ubuntu-24.04`). |
+| **macOS** (`aarch64`, macOS 13.3+) | **Configured in CI** (`macos-latest` in `.github/workflows/ci.yml`) | **Configured in CI** (`.dmg` in `release.yml`, `minos 13.3`, ad-hoc signed, CLI + `agent-src` smoke checks) | **Not yet run on physical Mac** | IOKit nearest `IOUSBHostDevice` lookup (`ports_macos.cpp`), non-blocking `flock`/`TIOCEXCL`/`IOSSIOSPEED`, Homebrew Python discovery, and DMG flows await real Mac verification (`docs/test-scenarios.md`). |
+| **Windows** (`x86_64`, Windows 10 1809+ / 11) | **Configured in CI** (`windows-latest` in `.github/workflows/ci.yml`, `/MT` static CRT) | **Configured in CI** (`.exe` NSIS + WebView2 `downloadBootstrapper` in `release.yml`, DLL & CLI smoke checks) | **Not yet run on physical Windows** | Overlapped serial I/O, `COM10+`, `&MI_` USB composition, Job Object child cleanup, and non-ASCII profile fallback (`C:\.malgrind\projects`) await real Windows runs (`docs/test-scenarios.md`). |
 
 ### MCU Families & Modes
 
 | Family / Mode | Engine & Build Support | Automated Tests | Hardware Verification | Notes |
 |---|---|---|---|---|
-| **ESP32 (ESP-IDF)** (`esp32`, Xtensa / RISC-V) | Implemented (`host/src/families/esp32.cpp`, `agent/esp32/`, `platforms/esp32/`) | **Verified** (`families`, `pio`, `flash`, `devices`, `serve`, `session`, `cli`, `series`, `memcheck` pass on Linux; `esp32.cpp` compiled against stub IDF headers with ASan/UBSan for `CONFIG_MALGRIND_MEMCHECK=0/1`) | **Partial** (0.4.0 baseline run/attach/backup/`verify_flash` verified on ESP32-D0WD-V3; Agent v2, opt-in memcheck, and JTAG board tests still open) | Native USB (`VID 303a`) hints `esp32` tentatively; generic bridges stay neutral until probed. |
-| **STM32 (Cortex-M)** (`stm32`, `ArmV7M`) | Implemented (`platforms/cortexm/`, `agent/stm32/`, `host/src/families/stm32.*`) | **Verified (host & mocked)** (`cortexm`, `families`, `pio`, `probe_config`, `serve`, `setup` pass on Linux; `autostart.cpp` syntax-checked on host; `arm-none-eabi-g++` cross-compile pending) | **Pending hardware** | `--wrap=SysTick_Handler` (leaf + LR depth-2) and OpenOCD SWD (`0x08000000`) zero-reset ID/backup/restore. |
-| **RP2040 (Raspberry Pi Pico)** (`rp2040`, `ArmV7M` M0+) | Implemented (`platforms/cortexm/`, `agent/rp2040/`, `host/src/families/rp2040.*`) | **Verified (host & mocked)** (`cortexm`, `families`, `pio`, `boards`, `devices`, `probe_config`, `serve` pass on Linux; `autostart.cpp` syntax-checked on host; `arm-none-eabi-g++` cross-compile pending) | **Pending hardware** | `--wrap=isr_systick` + 1 us `TIMERAWL` scaling, `HaltResume` probe sampling, and OpenOCD (`0x10000000`) or `picotool` BOOTSEL backup (`2e8a:000c` stays generic). |
-| **Debug probe (OpenOCD / SWD / JTAG)** | Implemented for flat sampling (`openocd`, `openocd_source`, `probe_config`, `ops`/`plan`/`serve` RPCs, selectable UI probe tiles & target `<datalist>`) | **Verified (scripted/mocked)** (`openocd`, `openocd_source`, `probe_config`, `settings`, `serve`, plus UI tests) | **Pending hardware** | Host/RPC/UI verified via `fake_tool` & mocked TCL servers; physical ST-Link/Pico/ESP32 rate checks remain open. |
+| **ESP32 (ESP-IDF)** (`esp32`, Xtensa / RISC-V) | Implemented (`host/src/families/esp32.cpp`, `agent/esp32/`, `platforms/esp32/`) | **Verified** (`families`, `pio`, `flash`, `devices`, `serve`, `session`, `cli`, `series`, `memcheck`, `settings` pass on Linux) | **Partial** (0.4.0 baseline verified on ESP32-D0WD-V3; configurable UART/USB-JTAG, PSRAM memcheck, and `firmware/esp32_leaks` bench envs await hardware) | Configurable `UART0`/`UART1`/`UART2`/pins or `USB-Serial-JTAG`, separate PSRAM heap walk & `.ext_ram` roots (`docs/memcheck-bench.md`). |
+| **STM32 (Cortex-M)** (`stm32`, `ArmV7M` / `ArmV6M`) | Implemented (`platforms/cortexm/`, `agent/stm32/`, `host/src/families/stm32.*`, `firmware/stm32/`) | **Verified (host & mocked)** (`cortexm`, `cortexm_memcheck`, `families`, `pio`, `probe_config`, `serve`, `setup` pass on Linux) | **Pending physical hardware** (`docs/hw-checklists/stm32-rp2040.md`) | `--wrap=SysTick_Handler` + RAM VTOR patching, `PRIMASK` ARMv6-M support, 2 KiB non-blocking TX ring, selectable `USART`/`LPUART`, opt-in `_malloc_r`..`_free_r` memcheck, and OpenOCD SWD (`0x08000000`). |
+| **RP2040 (Raspberry Pi Pico)** (`rp2040`, `ArmV6M`) | Implemented (`platforms/cortexm/`, `agent/rp2040/`, `host/src/families/rp2040.*`, `firmware/rp2040/`) | **Verified (host & mocked)** (`cortexm`, `cortexm_memcheck`, `families`, `pio`, `boards`, `devices`, `probe_config`, `serve` pass on Linux) | **Pending physical hardware** (`docs/hw-checklists/stm32-rp2040.md`) | `--wrap=isr_systick` + constructor `exception_set_exclusive_handler`, `TIMERAWL` scaling, USB-CDC or UART0/1 with custom pins, opt-in `_malloc_r`..`_free_r` memcheck (`pico_malloc`-safe), and OpenOCD SWD / `picotool` BOOTSEL (`2e8a:000c` stays generic). |
+| **Debug probe (OpenOCD / SWD / JTAG)** | Implemented for flat sampling (`openocd`, `openocd_source`, `probe_config`, `ops`/`plan`/`serve` RPCs, selectable UI probe tiles & target `<datalist>`) | **Verified (scripted/mocked)** (`openocd`, `openocd_source`, `probe_config`, `settings`, `serve`, plus UI tests) | **Pending physical hardware** | SWD transport selection, `capture {}` TCL queries, per-target multi-core `HaltResume`, and timeout socket reset; physical ST-Link/Pico/ESP32 checks remain open. |
 
 Baseline 0.4.0 measurement on the ESP32 (160 MHz, 2 cores, demo firmware): 997 Hz per core = 2000 samples/s, 0 dropped,
 about 1.5 % overhead. Agent v2 sleep overhead and opt-in Memcheck overhead await real hardware measurement.
@@ -260,11 +271,13 @@ build falls back to this repository.
 - Sampling uses one `gptimer` per core (997 Hz by default; prime, so it never aliases with the RTOS tick) and ESP-IDF's own
   `esp_backtrace_*` unwinder. The ISR is IRAM-safe (`CONFIG_GPTIMER_ISR_IRAM_SAFE`).
 - It starts itself from a constructor, so your firmware needs no call. malgrind builds with `agent/esp32/inject.py` (a PlatformIO
-  pre-script), your `sdkconfig` plus `agent/esp32/sdkconfig.agent` (console at 921600, FreeRTOS trace/runtime stats), and
+  pre-script), your `sdkconfig` plus dynamic telemetry configuration generated from `agent/esp32/sdkconfig.agent` (selectable
+  UART0/1/2 + TX/RX GPIO + baud or built-in USB-Serial-JTAG, FreeRTOS trace/runtime stats), and
   optionally `agent/esp32/sdkconfig.memcheck` when *Check memory errors* is enabled, all inside `<project>/.pio/malgrind/`.
   The notes in `host/src/families/esp32.hpp` explain why.
-- UART0 uses the interrupt-driven driver with a TX ring buffer (and non-blocking RX polling in `flusher_task` for v2 `COMMAND`
-  frames); plain stdout busy-waits and would dominate the profile. `ESP_LOG` text on the same UART still arrives (the engine
+- The configured telemetry transport uses an interrupt-driven ring buffer (UART driver with TX ring and non-blocking RX
+  polling, or USB-Serial-JTAG with bounded 20 ms write timeouts so disconnected USB never blocks); plain stdout busy-waits
+  and would dominate the profile. Console `ESP_LOG` text sharing the same transport still arrives (the engine
   separates it from frames).
 - The two innermost frames of every raw stack are the sampler itself. `MALGRIND_ESP32_SKIP=2` removes them; if an IDF update
   changes the interrupt path, extra frames show up at the leaves, adjust the value.
@@ -334,7 +347,8 @@ core/                         freestanding C++20 agent core: stack table, double
 platforms/                    target ports: host (Linux SIGALRM), esp32 (ESP-IDF), cortexm (ARMv6-M/v7-M/v8-M)
 agent/                        per-family build injection + family.json: esp32, stm32, rp2040
 apps/host_runner/             demo Linux workload that profiles itself
-firmware/esp32/               PlatformIO + ESP-IDF demo project (knows nothing about malgrind)
+firmware/                    demo/test projects (esp32, esp32_leaks, stm32, rp2040) — know nothing about malgrind
+docs/                         hardware verification checklists (stm32-rp2040.md, memcheck-bench.md, test-scenarios.md)
 host/                         malgrind-cli engine (+ tests/):
   src/os/                       OS backends for Linux, macOS, and Windows (paths, process, serial, ports, usb, access, console, socket, tools)
   src/families/                 chip-family abstraction, registry, Esp32Family, Stm32Family, Rp2040Family
@@ -343,7 +357,7 @@ app/                          desktop app: Tauri shell (src-tauri/), sidecar bui
 scripts/                      check-portability.mjs, cpp-share.mjs, version.mjs (+ node:test suites)
 ```
 
-Measured C++ share: **`71.4% (14028 / 19644 lines)`** (from `node scripts/cpp-share.mjs` across `core`, `host`, `platforms`,
+Measured C++ share: **`74.1% (17639 / 23816 lines)`** (from `node scripts/cpp-share.mjs` across `core`, `host`, `platforms`,
 `agent`, `apps`, `app/src`, and `app/src-tauri/src`, excluding generated, vendored, and test files); the TypeScript UI only draws.
 
 Prior art studied: [esp32-semihosting-profiler](https://github.com/open-pe/esp32-semihosting-profiler),
