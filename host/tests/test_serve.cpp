@@ -152,7 +152,7 @@ struct Harness {
         extra_devices.push_back(d);
         return d;
     }
-    Device plug(const std::string& path, std::string id = "", std::string name = "") {
+    Device plug(const std::string& path, std::string id = "", std::string name = "", std::string family_hint = "") {
         Device d;
         d.kind = DeviceKind::Serial;
         d.path = path;
@@ -170,6 +170,7 @@ struct Harness {
         d.id = std::move(id);
         d.title = d.name;
         d.access = os::port_access(d.path);
+        d.family_hint = std::move(family_hint);
         std::scoped_lock lock(devices_mutex);
         extra_devices.push_back(d);
         return d;
@@ -327,6 +328,26 @@ void probe_finds_agent() {
     const auto stm_agent = h.call({{"cmd", "probe"}, {"device", dev.id}});
     assert(stm_agent["ok"] && stm_agent["result"]["agent"] == true && stm_agent["result"]["arch"] == "armv7m");
     assert(stm_agent["result"]["family"] == "stm32" && stm_agent["result"]["family_name"] == "STM32 (Cortex-M)");
+
+    // Agent frame for ArmV6M prefers family_hint when it handles ArmV6M (STM32F0/G0/L0 vs RP2040).
+    const auto stm_vcp = h.plug("fake-stm-m0", "usb-0483-374b-sn-m0", "ttyACM9", "stm32");
+    h.set_source_factory([](const Device&, unsigned) {
+        auto src = std::make_unique<MemorySource>();
+        malgrind::Profiler p({"arm-m0", malgrind::Arch::ArmV6M, 48'000'000, 1}, 997);
+        const std::uint32_t pc = 0x08001000;
+        p.record(0, &pc, 1, 10);
+        std::vector<std::uint8_t> bytes;
+        p.flush([&](const std::uint8_t* d, std::size_t n) { bytes.insert(bytes.end(), d, d + n); }, [] {}, 100);
+        src->push(bytes);
+        src->close();
+        return std::variant<std::unique_ptr<ByteSource>, os::OpenFailure>(std::move(src));
+    });
+    const auto stm_m0_probe = h.call({{"cmd", "probe"}, {"device", stm_vcp.id}});
+    assert(stm_m0_probe["ok"] && stm_m0_probe["result"]["agent"] == true && stm_m0_probe["result"]["arch"] == "armv6m");
+    assert(stm_m0_probe["result"]["family"] == "stm32" && stm_m0_probe["result"]["family_name"] == "STM32 (Cortex-M)");
+    const auto generic_m0_probe = h.call({{"cmd", "probe"}, {"device", dev.id}});
+    assert(generic_m0_probe["ok"] && generic_m0_probe["result"]["arch"] == "armv6m");
+    assert(generic_m0_probe["result"]["family"] == "rp2040");
 
     h.set_source_factory([](const Device&, unsigned) {
         auto src = std::make_unique<MemorySource>();
@@ -539,6 +560,36 @@ void runs_belong_to_projects() {
     h.call({{"cmd", "stop"}});
     const auto list = h.call({{"cmd", "projects"}})["result"];
     assert(list[0]["run_count"] == 1 && list[0]["last_run"].is_string() && h.runs()[0]["project_id"] == id);
+
+    // Missing saved project.elf warns cleanly without breaking attach.
+    const fs::path gone_elf = h.root / "gone.elf";
+    {
+        std::string bytes(52, '\0');
+        bytes[0] = '\x7f';
+        bytes[1] = 'E';
+        bytes[2] = 'L';
+        bytes[3] = 'F';
+        bytes[4] = 1; // ELF32
+        bytes[5] = 1; // little endian
+        bytes[18] = 94; // Xtensa
+        std::ofstream(gone_elf, std::ios::binary) << bytes;
+    }
+    const auto with_elf = add_project(h, {{"source", "none"}, {"name", "WithELF"}, {"elf", os::to_utf8(gone_elf)}});
+    assert(with_elf["ok"]);
+    fs::remove(os::from_utf8(with_elf["result"]["elf"].get<std::string>()));
+    fs::remove(gone_elf);
+    const std::size_t events_before = h.events.size();
+    const auto att_missing = h.call({{"cmd", "attach"}, {"device", other.id}, {"name", "missing-proj-elf"}, {"project", with_elf["result"]["id"]}});
+    assert(att_missing["ok"]);
+    bool saw_missing_elf_notice = false;
+    for (std::size_t i = events_before; i < h.events.size(); ++i) {
+        if (h.events[i].value("event", "") == "notice" &&
+            contains(h.events[i].value("text", ""), "project firmware ELF does not exist")) {
+            saw_missing_elf_notice = true;
+        }
+    }
+    assert(saw_missing_elf_notice);
+    assert(h.call({{"cmd", "stop"}})["ok"]);
 }
 
 void setup_reports_the_machine() {
@@ -1764,7 +1815,7 @@ void probe_run_end_to_end() {
 
         const auto snap = h.call({{"cmd", "snapshot"}, {"window_s", 0}})["result"];
         assert(snap["stats"]["overhead_pct"].is_null());
-        assert(snap["stats"]["arch"] == "armv7m");
+        assert(snap["stats"]["arch"] == "armv6m");
         assert(snap["stats"]["ncores"] == 2);
 
         assert(h.call({{"cmd", "stop"}})["ok"]);

@@ -287,7 +287,10 @@
         }
       }),
       sidecar.on('notice', (e) => (notices = [...notices, e.text])),
-      sidecar.on('ended', () => (live = false)),
+      sidecar.on('ended', () => {
+        live = false;
+        void poll(true);
+      }),
     ];
     return () => offs.forEach((off) => off());
   });

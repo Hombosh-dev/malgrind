@@ -61,6 +61,12 @@ export function targetCfgProblem(targetCfg: string): string | null {
   const trimmed = targetCfg.trim();
   if (trimmed === '') return 'Target config must not be blank.';
   if (trimmed.startsWith('-')) return 'Target config must not start with "-".';
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/.test(trimmed)) {
+    return 'Target config must be a relative path.';
+  }
+  if (trimmed.split(/[\\/]/).some((seg) => seg === '..')) {
+    return 'Target config must not contain ".." path segments.';
+  }
   return null;
 }
 

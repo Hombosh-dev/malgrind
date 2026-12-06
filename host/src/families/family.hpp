@@ -104,6 +104,11 @@ public:
                             const std::filesystem::path& out, const LineFn& on_line) const;
     virtual void write_flash(const ToolContext& tools, const std::string& port, const std::filesystem::path& image,
                              const LineFn& on_line) const;
+    virtual void write_flash_board(const ToolContext& tools, const std::string& port, const BoardIdentity& board,
+                                   const std::filesystem::path& image, const LineFn& on_line) const {
+        (void)board;
+        write_flash(tools, port, image, on_line);
+    }
     [[nodiscard]] virtual bool is_agent_image(const std::filesystem::path& image) const;
     [[nodiscard]] virtual std::vector<std::string> addr2line_names(Arch arch) const = 0;
     [[nodiscard]] virtual std::vector<ExtraElf> extra_symbol_files(const std::filesystem::path& home, Arch arch,

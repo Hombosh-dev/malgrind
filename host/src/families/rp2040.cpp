@@ -532,6 +532,57 @@ public:
     }
 
     [[nodiscard]] unsigned agent_baud() const override { return kRp2040AgentBaud; }
+    [[nodiscard]] std::vector<TelemetryTransportOption> telemetry_options() const override {
+        return {
+            {"usb_cdc", "USB CDC (built-in USB)", false, false, -1},
+            {"uart0", "UART0 (GPIO 0/1 default)", true, true, 29},
+            {"uart1", "UART1 (GPIO 4/5 default)", true, true, 29},
+        };
+    }
+    [[nodiscard]] std::string default_telemetry_transport() const override { return "usb_cdc"; }
+    [[nodiscard]] unsigned effective_baud(const RunSettings& settings) const override {
+        std::string err;
+        const auto norm = sanitize_telemetry_transport(settings.telemetry_transport, err);
+        const std::string transport = (!norm || norm->empty()) ? default_telemetry_transport() : *norm;
+        if (transport == "usb_cdc") return kRp2040AgentBaud;
+        return settings.telemetry_baud != 0 ? settings.telemetry_baud : kRp2040AgentBaud;
+    }
+    [[nodiscard]] std::string validate_telemetry(const RunSettings& settings, const ProjectInfo& /*project*/,
+                                                 const std::string& /*env*/, std::string& warning) const override {
+        warning.clear();
+        std::string err;
+        const auto norm = sanitize_telemetry_transport(settings.telemetry_transport, err);
+        if (!norm) return err;
+        const std::string transport = norm->empty() ? default_telemetry_transport() : *norm;
+        const bool is_uart = (transport == "uart0" || transport == "uart1");
+        if (!is_uart && transport != "usb_cdc") {
+            return std::format("unsupported telemetry transport '{}' for RP2040 (expected usb_cdc, uart0, or uart1)",
+                               transport);
+        }
+        if (settings.telemetry_baud != 0 && !is_supported_baud(settings.telemetry_baud)) {
+            return std::format("unsupported telemetry baud rate: {}", settings.telemetry_baud);
+        }
+        if (settings.telemetry_tx_pin < -1 || settings.telemetry_rx_pin < -1) {
+            return "invalid telemetry GPIO pin: use -1 for default or a pin between 0 and 29";
+        }
+        if (!is_uart) {
+            if (settings.telemetry_tx_pin >= 0 || settings.telemetry_rx_pin >= 0) {
+                return "USB CDC does not accept custom TX/RX GPIO pins";
+            }
+        } else {
+            if (settings.telemetry_tx_pin > 29) {
+                return "telemetry TX GPIO pin must be between 0 and 29 (or -1 for default)";
+            }
+            if (settings.telemetry_rx_pin > 29) {
+                return "telemetry RX GPIO pin must be between 0 and 29 (or -1 for default)";
+            }
+            if (settings.telemetry_tx_pin >= 0 && settings.telemetry_rx_pin >= 0 &&
+                settings.telemetry_tx_pin == settings.telemetry_rx_pin) {
+                return "telemetry TX and RX GPIO pins must be different";
+            }
+        }
+        return {};
+    }
 
     [[nodiscard]] AgentCommands agent_commands(const ToolContext& tools, const ProjectInfo& project,
                                                const std::string& env, const std::string& port,
@@ -540,6 +591,11 @@ public:
         const auto p = agent_paths(project, tools.agent_root);
         const fs::path proj_dir = absolute_path(project.dir);
         const unsigned rate_hz = settings.rate_hz != 0 ? settings.rate_hz : kDefaultRateHz;
+        std::string transport_err;
+        const auto sanitized_transport = sanitize_telemetry_transport(settings.telemetry_transport, transport_err);
+        const std::string transport =
+            (!sanitized_transport || sanitized_transport->empty()) ? default_telemetry_transport() : *sanitized_transport;
+        const unsigned baud = effective_baud(settings);
 
         std::vector<std::string> build_argv{os::to_utf8(tools.pio), "run", "-d", os::to_utf8(proj_dir), "-e", env};
         std::vector<std::string> upload_argv = build_argv;
@@ -558,7 +614,17 @@ public:
             "MALGRIND_PLATFORMS_DIR=" + os::to_utf8(p.root / "platforms"),
             "MALGRIND_RATE_HZ=" + std::to_string(rate_hz),
             "MALGRIND_START_SAMPLING=1",
+            "MALGRIND_TELEMETRY_TRANSPORT=" + transport,
+            "MALGRIND_TELEMETRY_BAUD=" + std::to_string(baud),
         };
+        if (transport == "uart0" || transport == "uart1") {
+            if (settings.telemetry_tx_pin >= 0) {
+                env_vars.push_back("MALGRIND_TELEMETRY_TX_PIN=" + std::to_string(settings.telemetry_tx_pin));
+            }
+            if (settings.telemetry_rx_pin >= 0) {
+                env_vars.push_back("MALGRIND_TELEMETRY_RX_PIN=" + std::to_string(settings.telemetry_rx_pin));
+            }
+        }
 
         return {{std::move(build_argv), env_vars},
                 {std::move(upload_argv), std::move(env_vars)},

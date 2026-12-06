@@ -560,7 +560,7 @@ void stm32_metadata_and_usb() {
         assert(stm.probe_sample_mode(dwt) == ProbeSampleMode::DwtPcsr);
         assert(stm.probe_target_arch(dwt) == Arch::ArmV7M);
     }
-    assert(stm.probe_target_arch("target/stm32l0.cfg") == Arch::ArmV7M);
+    assert(stm.probe_target_arch("target/stm32l0.cfg") == Arch::ArmV6M);
     assert(!stm.probe_target_arch("target/esp32s3.cfg").has_value());
 }
 
@@ -681,9 +681,27 @@ void stm32_agent_commands_and_image() {
     assert(has_env("MALGRIND_START_SAMPLING=1"));
     assert(cmds.build.env == cmds.upload.env);
 
-    // Default rate_hz (0) resolves to kDefaultRateHz (997)
+    // Default rate_hz (0) resolves to kDefaultRateHz (997), and telemetry defaults are valid.
     const auto def_cmds = stm.agent_commands(tools, *proj, "nucleo_f401re", "/dev/ttyACM0", {}, true);
     assert(std::ranges::find(def_cmds.build.env, "MALGRIND_RATE_HZ=997") != def_cmds.build.env.end());
+    assert(std::ranges::find(def_cmds.build.env, "MALGRIND_TELEMETRY_BAUD=115200") != def_cmds.build.env.end());
+    assert(std::ranges::none_of(def_cmds.build.env, [](const std::string& e) {
+        return e.starts_with("MALGRIND_TELEMETRY_TRANSPORT=");
+    }));
+
+    // Explicit STM32 telemetry options, validation, and forwarding.
+    const auto telem_opts = stm.telemetry_options();
+    assert(telem_opts.size() == 8 && telem_opts[0].id == "auto" && stm.default_telemetry_transport() == "auto");
+    std::string warn;
+    assert(stm.validate_telemetry({.telemetry_transport = "usart2", .telemetry_baud = 460800}, *proj, "nucleo_f401re", warn).empty());
+    assert(!stm.validate_telemetry({.telemetry_transport = "usb_jtag"}, *proj, "nucleo_f401re", warn).empty());
+    assert(!stm.validate_telemetry({.telemetry_baud = 12345}, *proj, "nucleo_f401re", warn).empty());
+    assert(!stm.validate_telemetry({.telemetry_tx_pin = 2}, *proj, "nucleo_f401re", warn).empty());
+    const auto custom_telem = stm.agent_commands(
+        tools, *proj, "nucleo_f401re", "/dev/ttyACM0",
+        {.telemetry_transport = "usart2", .telemetry_baud = 460800}, false);
+    assert(std::ranges::find(custom_telem.build.env, "MALGRIND_TELEMETRY_TRANSPORT=usart2") != custom_telem.build.env.end());
+    assert(std::ranges::find(custom_telem.build.env, "MALGRIND_TELEMETRY_BAUD=460800") != custom_telem.build.env.end());
 
     // Missing agent files throw cleanly
     bool missing_threw = false;
@@ -741,7 +759,8 @@ void stm32_helpers_and_mocked_flash_ops() {
     assert((stm32_openocd_args("0483", "374b", "SN01", "target/stm32f1x.cfg") ==
             std::vector<std::string>{"-f", "interface/stlink.cfg", "-c", "adapter serial SN01", "-f", "target/stm32f1x.cfg"}));
     assert((stm32_openocd_args("0d28", "0204", "", "target/stm32f4x.cfg") ==
-            std::vector<std::string>{"-f", "interface/cmsis-dap.cfg", "-f", "target/stm32f4x.cfg"}));
+            std::vector<std::string>{"-f", "interface/cmsis-dap.cfg", "-c", "transport select swd", "-f",
+                                     "target/stm32f4x.cfg"}));
     assert((stm32_openocd_args("", "", "", "target/stm32l4x.cfg") ==
             std::vector<std::string>{"-f", "interface/stlink.cfg", "-f", "target/stm32l4x.cfg"}));
 
@@ -749,6 +768,7 @@ void stm32_helpers_and_mocked_flash_ops() {
     ScopedEnv save_path("PATH", "");
     ScopedEnv save_core("PLATFORMIO_CORE_DIR", std::nullopt);
     ScopedEnv save_drive("SystemDrive", std::nullopt);
+    ScopedEnv save_log("FAKE_LOG", std::nullopt);
     ScopedEnv save_rpc("FAKE_OPENOCD_RPC_LOG", std::nullopt);
     ScopedEnv save_id("FAKE_OPENOCD_IDCODE", std::nullopt);
     ScopedEnv save_sz("FAKE_OPENOCD_FLASH_SIZE", std::nullopt);
@@ -768,7 +788,9 @@ void stm32_helpers_and_mocked_flash_ops() {
     write(pkg / "scripts/interface/stlink.cfg", "# stlink\n");
 
     const auto rpc_log = root / "rpc.log";
+    const auto tool_log = root / "tool.log";
     os::set_env("FAKE_OPENOCD_RPC_LOG", os::to_utf8(rpc_log));
+    os::set_env("FAKE_LOG", os::to_utf8(tool_log));
     os::set_env("FAKE_OPENOCD_IDCODE", "0x10076413");
     os::set_env("FAKE_OPENOCD_FLASH_SIZE", "0x00020000"); // 128 KiB
     os::set_env("MALGRIND_STM32_TARGET", "target/stm32f4x.cfg");
@@ -783,9 +805,9 @@ void stm32_helpers_and_mocked_flash_ops() {
     {
         const std::string rpc = slurp(rpc_log);
         assert(contains(rpc, "init\n"));
-        assert(contains(rpc, "mdw 0xE0042000\n"));
-        assert(contains(rpc, "flash probe 0\n"));
-        assert(contains(rpc, "flash banks\n"));
+        assert(contains(rpc, "capture { mdw 0xE0042000 }\n"));
+        assert(contains(rpc, "capture { flash probe 0 }\n"));
+        assert(contains(rpc, "capture { flash banks }\n"));
         assert(!contains(rpc, "reset\n"));
     }
 
@@ -796,7 +818,7 @@ void stm32_helpers_and_mocked_flash_ops() {
     const BoardIdentity dap_id = stm.identify(tools, "", {});
     assert(dap_id.key == "10036410-00020000");
     assert(dap_id.chip == "STM32F1");
-    assert(contains(slurp(rpc_log), "dap info\n"));
+    assert(contains(slurp(rpc_log), "capture { dap info }\n"));
     os::unset_env("FAKE_OPENOCD_MDW_FAIL");
 
     // read_flash into a path containing a space
@@ -823,6 +845,16 @@ void stm32_helpers_and_mocked_flash_ops() {
         assert(contains(rpc, "program "));
         assert(contains(rpc, "0x08000000 verify reset\n"));
     }
+
+    // write_flash_board uses BoardIdentity::chip target config directly when MALGRIND_STM32_TARGET is unset.
+    os::unset_env("MALGRIND_STM32_TARGET");
+    fs::remove(tool_log);
+    fs::remove(rpc_log);
+    stm.write_flash_board(tools, "", dap_id, dump_file, {});
+    assert(contains(slurp(tool_log), "-f target/stm32f1x.cfg"));
+    assert(!contains(slurp(rpc_log), "flash probe 0"));
+    assert(contains(slurp(rpc_log), "0x08000000 verify reset\n"));
+    os::set_env("MALGRIND_STM32_TARGET", "target/stm32f4x.cfg");
 
     bool missing_img_threw = false;
     try {
@@ -875,8 +907,8 @@ void rp2040_metadata_and_usb() {
     assert(rp.probe_sample_mode("rp2040") == ProbeSampleMode::HaltResume);
     assert(rp.probe_sample_mode("target/stm32f4x.cfg") == ProbeSampleMode::Auto);
     assert(rp.probe_sample_mode("") == ProbeSampleMode::Auto);
-    assert(rp.probe_target_arch("target/rp2040.cfg") == Arch::ArmV7M);
-    assert(rp.probe_target_arch("rp2040") == Arch::ArmV7M);
+    assert(rp.probe_target_arch("target/rp2040.cfg") == Arch::ArmV6M);
+    assert(rp.probe_target_arch("rp2040") == Arch::ArmV6M);
     assert(!rp.probe_target_arch("target/stm32f4x.cfg").has_value());
     assert(!rp.probe_target_arch("").has_value());
 }
@@ -970,6 +1002,30 @@ void rp2040_agent_commands_and_image() {
 
     const auto def_cmds = rp.agent_commands(tools, *proj, "pico", "/dev/ttyACM0", {}, true);
     assert(std::ranges::find(def_cmds.build.env, "MALGRIND_RATE_HZ=997") != def_cmds.build.env.end());
+    assert(std::ranges::find(def_cmds.build.env, "MALGRIND_TELEMETRY_TRANSPORT=usb_cdc") != def_cmds.build.env.end());
+    assert(std::ranges::find(def_cmds.build.env, "MALGRIND_TELEMETRY_BAUD=115200") != def_cmds.build.env.end());
+
+    // Explicit RP2040 telemetry options, validation, effective_baud, and UART pin forwarding.
+    const auto telem_opts = rp.telemetry_options();
+    assert(telem_opts.size() == 3 && telem_opts[0].id == "usb_cdc" && !telem_opts[0].supports_baud &&
+           telem_opts[1].id == "uart0" && telem_opts[1].supports_pins && telem_opts[1].max_gpio == 29 &&
+           telem_opts[2].id == "uart1");
+    assert(rp.default_telemetry_transport() == "usb_cdc");
+    assert(rp.effective_baud({.telemetry_transport = "usb_cdc", .telemetry_baud = 921600}) == 115200);
+    assert(rp.effective_baud({.telemetry_transport = "uart1", .telemetry_baud = 921600}) == 921600);
+    std::string warn;
+    assert(rp.validate_telemetry({.telemetry_transport = "uart1", .telemetry_baud = 460800, .telemetry_tx_pin = 4, .telemetry_rx_pin = 5}, *proj, "pico", warn).empty());
+    assert(!rp.validate_telemetry({.telemetry_transport = "uart2"}, *proj, "pico", warn).empty());
+    assert(!rp.validate_telemetry({.telemetry_transport = "usb_cdc", .telemetry_tx_pin = 0}, *proj, "pico", warn).empty());
+    assert(!rp.validate_telemetry({.telemetry_transport = "uart0", .telemetry_tx_pin = 30}, *proj, "pico", warn).empty());
+    assert(!rp.validate_telemetry({.telemetry_transport = "uart0", .telemetry_tx_pin = 4, .telemetry_rx_pin = 4}, *proj, "pico", warn).empty());
+    const auto uart_cmds = rp.agent_commands(
+        tools, *proj, "pico", "/dev/ttyACM0",
+        {.telemetry_transport = "uart1", .telemetry_baud = 460800, .telemetry_tx_pin = 8, .telemetry_rx_pin = 9}, false);
+    assert(std::ranges::find(uart_cmds.build.env, "MALGRIND_TELEMETRY_TRANSPORT=uart1") != uart_cmds.build.env.end());
+    assert(std::ranges::find(uart_cmds.build.env, "MALGRIND_TELEMETRY_BAUD=460800") != uart_cmds.build.env.end());
+    assert(std::ranges::find(uart_cmds.build.env, "MALGRIND_TELEMETRY_TX_PIN=8") != uart_cmds.build.env.end());
+    assert(std::ranges::find(uart_cmds.build.env, "MALGRIND_TELEMETRY_RX_PIN=9") != uart_cmds.build.env.end());
 
     bool missing_threw = false;
     try {
@@ -1030,7 +1086,8 @@ void rp2040_helpers_and_flash_ops() {
             std::vector<std::string>{"-f", "interface/cmsis-dap.cfg", "-c", "adapter speed 5000", "-c",
                                      "adapter serial E66141", "-f", "target/rp2040.cfg"}));
     assert((rp2040_openocd_args("0d28", "0204", "", "target/rp2040.cfg") ==
-            std::vector<std::string>{"-f", "interface/cmsis-dap.cfg", "-f", "target/rp2040.cfg"}));
+            std::vector<std::string>{"-f", "interface/cmsis-dap.cfg", "-c", "transport select swd", "-f",
+                                     "target/rp2040.cfg"}));
     assert((rp2040_openocd_args("", "", "", "target/rp2040.cfg") ==
             std::vector<std::string>{"-f", "interface/cmsis-dap.cfg", "-c", "adapter speed 5000", "-f",
                                      "target/rp2040.cfg"}));
@@ -1099,9 +1156,9 @@ void rp2040_helpers_and_flash_ops() {
     {
         const std::string rpc = slurp(rpc_log);
         assert(contains(rpc, "init\n"));
-        assert(contains(rpc, "mdw 0x40000000\n"));
-        assert(contains(rpc, "flash probe 0\n"));
-        assert(contains(rpc, "flash banks\n"));
+        assert(contains(rpc, "capture { mdw 0x40000000 }\n"));
+        assert(contains(rpc, "capture { flash probe 0 }\n"));
+        assert(contains(rpc, "capture { flash banks }\n"));
         assert(!contains(slurp(tool_log), "picotool "));
     }
 
@@ -1133,7 +1190,7 @@ void rp2040_helpers_and_flash_ops() {
     const BoardIdentity dap_id = rp.identify(tools, "", {});
     assert(dap_id.key == "0bc12477-00200000");
     assert(dap_id.chip == "RP2040");
-    assert(contains(slurp(rpc_log), "dap info\n"));
+    assert(contains(slurp(rpc_log), "capture { dap info }\n"));
     os::unset_env("FAKE_OPENOCD_MDW_FAIL");
 
     // 3. Fallback to picotool when OpenOCD fails startup
@@ -1152,12 +1209,12 @@ void rp2040_helpers_and_flash_ops() {
     rp.read_flash(tools, "", pico_id, pico_dump, {});
     assert(fs::exists(pico_dump) && fs::file_size(pico_dump) == pico_id.flash_bytes);
     assert(rp.is_agent_image(pico_dump));
-    assert(contains(slurp(tool_log), "picotool save -r 0x10000000 0x10200000 "));
+    assert(contains(slurp(tool_log), "picotool save -r 0x10000000 0x10200000 -t bin "));
     os::unset_env("FAKE_AGENT_IMAGE");
 
     fs::remove(tool_log);
     rp.write_flash(tools, "", pico_dump, {});
-    assert(contains(slurp(tool_log), "picotool load -v -x "));
+    assert(contains(slurp(tool_log), "picotool load -v -x -t bin -o 0x10000000 "));
 
     // 4. OpenOCD unavailable + FAKE_PICOTOOL_NO_BOOTSEL=1 throws actionable BOOTSEL / CMSIS-DAP error
     fs::remove_all(pkg_ocd);

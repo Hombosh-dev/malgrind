@@ -28,7 +28,7 @@ std::uintptr_t from_fd(int fd) noexcept {
     return fd < 0 ? kInvalid : static_cast<std::uintptr_t>(fd);
 }
 
-void set_cloexec(int fd) noexcept {
+[[maybe_unused]] void set_cloexec(int fd) noexcept {
     const int flags = ::fcntl(fd, F_GETFD, 0);
     if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }

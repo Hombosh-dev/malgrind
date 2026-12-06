@@ -285,7 +285,7 @@ private:
             const auto b = str_arg(req, "b");
             std::optional<unsigned> core;
             if (req.contains("core") && req["core"].is_number_unsigned()) core = req["core"].get<unsigned>();
-            return diff_runs(store_, a, b, core);
+            return diff_runs(store_, a, b, core, options_.home);
         }
         if (cmd == "export") return export_command(req);
         if (cmd == "write_file") return write_file_command(req);
@@ -474,9 +474,16 @@ private:
     json probe_serial_report(const Device& dev, const json& req) {
         const unsigned baud = opt_baud_arg(req);
         const auto r = probe_device(dev, options_.open_source, baud);
-        const Family* probed_family = r.agent ? family_for_arch(r.arch) : nullptr;
-        const Family* method_family =
-            probed_family ? probed_family : (!dev.family_hint.empty() ? family_by_id(dev.family_hint) : nullptr);
+        const Family* hinted_family = !dev.family_hint.empty() ? family_by_id(dev.family_hint) : nullptr;
+        const Family* probed_family = nullptr;
+        if (r.agent) {
+            if (hinted_family && hinted_family->handles_arch(r.arch)) {
+                probed_family = hinted_family;
+            } else {
+                probed_family = family_for_arch(r.arch);
+            }
+        }
+        const Family* method_family = probed_family ? probed_family : hinted_family;
         std::string problem; // why the chosen project cannot be built with the agent; none chosen: no problem yet
         if (const auto id = opt_str_arg(req, "project"); id && !id->empty()) {
             try {
@@ -727,15 +734,25 @@ private:
         if (baud != 0 && !is_supported_baud(baud)) {
             throw std::runtime_error(std::format("unsupported baud rate: {}", baud));
         }
+        std::string missing_project_elf;
         fs::path project_dir, elf = !settings.elf.empty() ? settings.elf : os::from_utf8(opt_str_arg(req, "elf").value_or(""));
         if (!elf.empty() && !fs::exists(elf)) throw std::runtime_error("the firmware ELF does not exist: " + os::to_utf8(elf));
         if (const auto id = opt_str_arg(req, "project"); id && !id->empty()) {
             const auto project = project_of(*id);
             project_id = project.id;
             project_dir = project.dir;
-            if (elf.empty()) elf = project.elf; // a project without code may still have been given its ELF
+            if (elf.empty() && !project.elf.empty()) { // a project without code may still have been given its ELF
+                if (fs::exists(project.elf)) {
+                    elf = project.elf;
+                } else {
+                    missing_project_elf = os::to_utf8(project.elf);
+                }
+            }
         }
         auto source = open_device_source(dev, options_.open_source, baud);
+        if (!missing_project_elf.empty()) {
+            send({{"event", "notice"}, {"text", "project firmware ELF does not exist: " + missing_project_elf}});
+        }
         remember_settings(project_id, settings);
         return start_live(std::move(source),
                           {.name = str_arg(req, "name"),
@@ -1143,7 +1160,7 @@ private:
         if (!pio) throw std::runtime_error(kNoPio);
         const auto dev = resolve_serial(device_arg(req));
         set_session(nullptr);
-        restore_flash(*pio, options_.home, dev.path, options_.backup_dir, build_line());
+        restore_flash(*pio, options_.home, dev.path, options_.backup_dir, build_line(), dev.family_hint);
         return json::object();
     }
 

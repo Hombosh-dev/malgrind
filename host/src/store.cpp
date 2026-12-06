@@ -12,6 +12,7 @@
 #include <ctime>
 #include <format>
 #include <iterator>
+#include <stdexcept>
 #include <tuple>
 
 namespace fs = std::filesystem;
@@ -20,7 +21,7 @@ namespace malgrind::host {
 
 namespace {
 
-constexpr std::array kArchs{Arch::Host, Arch::Xtensa, Arch::ArmV7M, Arch::RiscV32};
+constexpr std::array kArchs{Arch::Host, Arch::Xtensa, Arch::ArmV7M, Arch::RiscV32, Arch::ArmV6M};
 
 bool valid_id(std::string_view id) {
     return !id.empty() && id.size() <= 40 &&
@@ -48,7 +49,16 @@ std::uint64_t dir_bytes(const fs::path& dir) {
 // meta.json is replaced atomically: a crash leaves the old file or the new one, never half of one.
 void write_meta(const fs::path& dir, const RunMeta& meta) {
     const auto tmp = dir / "meta.json.tmp";
-    std::ofstream(tmp, std::ios::trunc) << nlohmann::json(meta).dump(2);
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        out << nlohmann::json(meta).dump(2);
+        out.flush();
+        if (!out) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            throw std::runtime_error("failed to write meta.json");
+        }
+    }
     fs::rename(tmp, dir / "meta.json");
 }
 
@@ -134,15 +144,18 @@ void RunWriter::save() {
 }
 
 void RunWriter::append(std::uint32_t t_ms, std::span<const std::uint8_t> bytes) {
+    std::uint64_t added = 0;
     while (!bytes.empty()) { // one record holds at most 65535 bytes
         const auto n = std::min<std::size_t>(bytes.size(), 0xffff);
         put_le(frames_, t_ms, 4);
         put_le(frames_, n, 2);
         frames_.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(n));
-        frames_bytes_ += 6 + n;
+        added += 6 + n;
         bytes = bytes.subspan(n);
     }
     frames_.flush();
+    if (!frames_) throw std::runtime_error("failed to write frames.mlg");
+    frames_bytes_ += added;
     meta_.duration_ms = t_ms;
     meta_.bytes = this->bytes();
     if (t_ms - last_saved_ms_ >= 1000) {

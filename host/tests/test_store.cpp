@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 
 using namespace malgrind;
 using namespace malgrind::host;
@@ -199,6 +200,35 @@ void bytes_tracked_across_writes() {
     fs::remove_all(root);
 }
 
+void armv6m_arch_and_write_error_safety() {
+    const auto root = fresh_root("malgrind_store_v6m");
+    RunStore store(root);
+    std::string id;
+    {
+        auto w = store.create({.name = "rp2040-run"});
+        id = w.meta().id;
+        w.set_target(Arch::ArmV6M, 2, 133.0);
+        w.finish(100);
+    }
+    RunStore again(root);
+    const auto loaded = again.get(id);
+    assert(loaded && loaded->arch == Arch::ArmV6M && loaded->ncores == 2);
+
+    // Pre-creating meta.json.tmp as a directory forces std::ofstream open failure on meta write,
+    // which must throw without clobbering the existing meta.json.
+    fs::create_directories(root / id / "meta.json.tmp");
+    bool threw = false;
+    try {
+        (void)again.update(id, "should-fail", std::nullopt);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw);
+    assert(again.get(id)->name == "rp2040-run");
+
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -211,5 +241,6 @@ int main() {
     elf_copy();
     device_id_roundtrip_and_legacy_meta();
     bytes_tracked_across_writes();
+    armv6m_arch_and_write_error_safety();
     std::puts("store ok");
 }

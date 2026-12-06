@@ -478,6 +478,44 @@ public:
     }
 
     [[nodiscard]] unsigned agent_baud() const override { return kStm32AgentBaud; }
+    [[nodiscard]] std::vector<TelemetryTransportOption> telemetry_options() const override {
+        return {
+            {"auto", "Auto (board default)", true, false, -1},
+            {"usart1", "USART1", true, false, -1},
+            {"usart2", "USART2", true, false, -1},
+            {"usart3", "USART3", true, false, -1},
+            {"usart4", "UART4 / USART4", true, false, -1},
+            {"usart5", "UART5 / USART5", true, false, -1},
+            {"usart6", "USART6", true, false, -1},
+            {"lpuart1", "LPUART1", true, false, -1},
+        };
+    }
+    [[nodiscard]] std::string default_telemetry_transport() const override { return "auto"; }
+    [[nodiscard]] std::string validate_telemetry(const RunSettings& settings, const ProjectInfo& /*project*/,
+                                                 const std::string& /*env*/, std::string& warning) const override {
+        warning.clear();
+        std::string err;
+        const auto norm = sanitize_telemetry_transport(settings.telemetry_transport, err);
+        if (!norm) return err;
+        const std::string transport = norm->empty() ? default_telemetry_transport() : *norm;
+        constexpr std::array<std::string_view, 8> kAllowed{
+            "auto", "usart1", "usart2", "usart3", "usart4", "usart5", "usart6", "lpuart1"};
+        if (std::ranges::find(kAllowed, transport) == kAllowed.end()) {
+            return std::format(
+                "unsupported telemetry transport '{}' for STM32 (expected auto, usart1..usart6, or lpuart1)",
+                transport);
+        }
+        if (settings.telemetry_baud != 0 && !is_supported_baud(settings.telemetry_baud)) {
+            return std::format("unsupported telemetry baud rate: {}", settings.telemetry_baud);
+        }
+        if (settings.telemetry_tx_pin < -1 || settings.telemetry_rx_pin < -1) {
+            return "invalid telemetry pin: use -1 for default";
+        }
+        if (settings.telemetry_tx_pin >= 0 || settings.telemetry_rx_pin >= 0) {
+            return "STM32 telemetry uses fixed UART pins and does not accept custom TX/RX GPIO pins";
+        }
+        return {};
+    }
 
     [[nodiscard]] AgentCommands agent_commands(const ToolContext& tools, const ProjectInfo& project,
                                                const std::string& env, const std::string& port,
@@ -486,6 +524,10 @@ public:
         const auto p = agent_paths(project, tools.agent_root);
         const fs::path proj_dir = absolute_path(project.dir);
         const unsigned rate_hz = settings.rate_hz != 0 ? settings.rate_hz : kDefaultRateHz;
+        std::string transport_err;
+        const auto sanitized_transport = sanitize_telemetry_transport(settings.telemetry_transport, transport_err);
+        const std::string transport = sanitized_transport.value_or(std::string{});
+        const unsigned baud = effective_baud(settings);
 
         std::vector<std::string> build_argv{os::to_utf8(tools.pio), "run", "-d", os::to_utf8(proj_dir), "-e", env};
         std::vector<std::string> upload_argv = build_argv;
@@ -505,7 +547,11 @@ public:
             "MALGRIND_PLATFORMS_DIR=" + os::to_utf8(p.root / "platforms"),
             "MALGRIND_RATE_HZ=" + std::to_string(rate_hz),
             "MALGRIND_START_SAMPLING=1",
+            "MALGRIND_TELEMETRY_BAUD=" + std::to_string(baud),
         };
+        if (!transport.empty() && transport != "auto") {
+            env_vars.push_back("MALGRIND_TELEMETRY_TRANSPORT=" + transport);
+        }
 
         return {{std::move(build_argv), env_vars},
                 {std::move(upload_argv), std::move(env_vars)},
@@ -607,6 +653,28 @@ public:
         const std::string prog_cmd =
             std::format("program {} 0x{:08x} verify reset", tcl_quote_path(image), kStm32FlashBase);
         const std::string prog_reply = probed.ocd.call(prog_cmd, 120000);
+        if (is_openocd_error_reply(prog_reply)) {
+            throw std::runtime_error(std::format("OpenOCD program failed: {}", trim_ascii(prog_reply)));
+        }
+    }
+
+    void write_flash_board(const ToolContext& tools, const std::string& port, const BoardIdentity& board,
+                           const fs::path& image, const LineFn& on_line) const override {
+        std::error_code ec;
+        if (!fs::is_regular_file(image, ec)) {
+            throw std::runtime_error("cannot write STM32 flash: image does not exist: " + os::to_utf8(image));
+        }
+        std::string target_cfg = target_override_from_env();
+        if (target_cfg.empty()) target_cfg = infer_stm32_target_from_text(board.chip);
+        if (target_cfg.empty()) {
+            write_flash(tools, port, image, on_line);
+            return;
+        }
+        const auto install = require_openocd(tools.home, openocd_package());
+        OpenOcd ocd = OpenOcd::start(install, select_stm32_probe_args(target_cfg), on_line);
+        const std::string prog_cmd =
+            std::format("program {} 0x{:08x} verify reset", tcl_quote_path(image), kStm32FlashBase);
+        const std::string prog_reply = ocd.call(prog_cmd, 120000);
         if (is_openocd_error_reply(prog_reply)) {
             throw std::runtime_error(std::format("OpenOCD program failed: {}", trim_ascii(prog_reply)));
         }

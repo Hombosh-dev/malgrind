@@ -73,6 +73,23 @@ std::optional<std::string> sanitize_target_cfg(std::string_view raw, std::string
         error = "invalid target config path: must not start with '-'";
         return std::nullopt;
     }
+    if (trimmed.front() == '/' || trimmed.front() == '\\' ||
+        (trimmed.size() >= 2 && std::isalpha(static_cast<unsigned char>(trimmed[0])) && trimmed[1] == ':')) {
+        error = "invalid target config path: must be a relative path";
+        return std::nullopt;
+    }
+    std::size_t pos = 0;
+    while (pos <= trimmed.size()) {
+        const auto sep = trimmed.find_first_of("/\\", pos);
+        const std::string_view seg =
+            sep == std::string::npos ? std::string_view(trimmed).substr(pos) : std::string_view(trimmed).substr(pos, sep - pos);
+        if (seg == "..") {
+            error = "invalid target config path: '..' path segments are not allowed";
+            return std::nullopt;
+        }
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+    }
     return trimmed;
 }
 

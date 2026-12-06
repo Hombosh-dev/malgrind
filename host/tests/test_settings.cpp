@@ -234,11 +234,19 @@ void target_cfg_validation_and_probe_plan() {
     std::string err;
     assert(sanitize_target_cfg("", err) == std::optional<std::string>{""});
     assert(sanitize_target_cfg("  target/stm32f4x.cfg  ", err) == std::optional<std::string>{"target/stm32f4x.cfg"});
+    assert(sanitize_target_cfg("board/st_nucleo_f4.cfg", err) == std::optional<std::string>{"board/st_nucleo_f4.cfg"});
     for (const std::string_view bad : {std::string_view{"   "},
                                        std::string_view{"-c shutdown"},
                                        std::string_view{"target/a.cfg\x1a"},
                                        std::string_view{"target/a.cfg\n"},
-                                       std::string_view{"target/a.cfg\0x", 14}}) {
+                                       std::string_view{"target/a.cfg\0x", 14},
+                                       std::string_view{"../evil.cfg"},
+                                       std::string_view{"target/../../evil.cfg"},
+                                       std::string_view{"target\\..\\evil.cfg"},
+                                       std::string_view{".."},
+                                       std::string_view{"/etc/passwd"},
+                                       std::string_view{"\\server\\share"},
+                                       std::string_view{"C:/foo.cfg"}}) {
         err.clear();
         assert(!sanitize_target_cfg(bad, err).has_value() && !err.empty());
     }

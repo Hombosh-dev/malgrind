@@ -292,7 +292,7 @@ void restore_flash(const fs::path& pio, const fs::path& home, const std::string&
             "no backup of this board ({}): malgrind takes one when it first flashes the agent onto a board. If you have this firmware's project, use \"Rebuild my project instead\"",
             board.key));
     on_line("restoring " + os::to_utf8(*file));
-    family->write_flash(tools, port, *file, on_line);
+    family->write_flash_board(tools, port, board, *file, on_line);
 }
 
 fs::path clone_project(const GithubRepo& repo, const fs::path& dest, const LineFn& on_line) {

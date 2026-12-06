@@ -73,13 +73,20 @@ describe('targetCfgProblem', () => {
   it('accepts empty or clean target configs', () => {
     expect(targetCfgProblem('')).toBeNull();
     expect(targetCfgProblem('target/stm32f4x.cfg')).toBeNull();
+    expect(targetCfgProblem('board/st_nucleo_f4.cfg')).toBeNull();
     expect(targetCfgProblem('  board/esp32s3.cfg  ')).toBeNull();
   });
-  it('rejects control chars, \\x1a, blanks, and leading hyphens', () => {
+  it('rejects control chars, \\x1a, blanks, leading hyphens, traversal, and absolute paths', () => {
     expect(targetCfgProblem('   ')).toContain('blank');
     expect(targetCfgProblem('-c shutdown')).toContain('"-"');
     expect(targetCfgProblem('target/a.cfg\x1a')).toContain('control');
     expect(targetCfgProblem('target/a.cfg\n')).toContain('control');
+    expect(targetCfgProblem('../evil.cfg')).toContain('..');
+    expect(targetCfgProblem('target/../../evil.cfg')).toContain('..');
+    expect(targetCfgProblem('target\\..\\evil.cfg')).toContain('..');
+    expect(targetCfgProblem('/etc/passwd')).toContain('relative');
+    expect(targetCfgProblem('\\server\\share')).toContain('relative');
+    expect(targetCfgProblem('C:/foo.cfg')).toContain('relative');
   });
 });
 
