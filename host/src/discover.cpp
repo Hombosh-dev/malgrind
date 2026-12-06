@@ -25,6 +25,8 @@ std::optional<Arch> arch_for_machine(std::uint16_t machine) noexcept {
 }
 
 bool machine_matches(Arch arch, std::uint16_t machine) {
+    // EM_ARM ELFs serve both Cortex-M profiles (ARMv7-M and ARMv6-M share e_machine 40).
+    if (arch == Arch::ArmV6M) return machine == 40;
     return arch_for_machine(machine) == arch;
 }
 
