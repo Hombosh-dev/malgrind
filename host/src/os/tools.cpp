@@ -20,6 +20,65 @@ bool contains_icase(std::string_view haystack, std::string_view needle) {
             }).empty();
 }
 
+bool starts_with_icase(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) return false;
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_unconfigured_macos_python_shim(const fs::path& candidate) {
+    if constexpr (kind() == Kind::MacOS) {
+        if (candidate == "/usr/bin/python3") {
+            // /usr/bin/python3 is an Xcode CLT shim that triggers a GUI install prompt when CLT is absent.
+            return capture({"/usr/bin/xcode-select", "-p"}).empty();
+        }
+    }
+    (void)candidate;
+    return false;
+}
+
+std::vector<fs::path> macos_extra_bin_dirs() {
+    std::vector<fs::path> dirs = {"/opt/homebrew/bin", "/usr/local/bin"};
+    std::error_code ec;
+    const fs::path py_versions("/Library/Frameworks/Python.framework/Versions");
+    if (fs::is_directory(py_versions, ec)) {
+        std::vector<fs::path> fw_dirs;
+        for (const auto& entry : fs::directory_iterator(py_versions, ec)) {
+            if (entry.is_directory(ec)) fw_dirs.push_back(entry.path() / "bin");
+        }
+        std::ranges::sort(fw_dirs, std::greater<>{});
+        dirs.insert(dirs.end(), fw_dirs.begin(), fw_dirs.end());
+    }
+    return dirs;
+}
+
+std::vector<fs::path> windows_extra_python_dirs() {
+    std::vector<fs::path> dirs;
+    if (const auto local_app_data = get_env("LOCALAPPDATA"); local_app_data && !local_app_data->empty()) {
+        const fs::path py_root = from_utf8(*local_app_data) / "Programs/Python";
+        std::error_code ec;
+        if (fs::is_directory(py_root, ec)) {
+            std::vector<fs::path> versions;
+            for (const auto& entry : fs::directory_iterator(py_root, ec)) {
+                if (entry.is_directory(ec) && starts_with_icase(entry.path().filename().string(), "Python3")) {
+                    versions.push_back(entry.path());
+                }
+            }
+            std::ranges::sort(versions, std::greater<>{});
+            dirs.insert(dirs.end(), versions.begin(), versions.end());
+        }
+    }
+    if (const auto user_profile = get_env("USERPROFILE"); user_profile && !user_profile->empty()) {
+        dirs.push_back(from_utf8(*user_profile) / ".local/bin");
+    }
+    return dirs;
+}
+
 } // namespace
 
 std::vector<fs::path> platformio_core_dirs(const fs::path& home) {
@@ -63,21 +122,45 @@ fs::path venv_bin(const fs::path& venv) {
 
 std::optional<std::vector<std::string>> find_python() {
     if constexpr (kind() == Kind::Windows) {
+        auto check_dir = [](const fs::path& dir) -> std::optional<std::vector<std::string>> {
+            for (const char* exe : {"python3.exe", "python.exe"}) {
+                const fs::path cand = dir / exe;
+                // WindowsApps holds zero-byte Microsoft Store aliases that open the Store instead of Python.
+                if (contains_icase(to_utf8(cand), "windowsapps")) continue;
+                std::error_code ec;
+                if (fs::is_regular_file(cand, ec)) return std::vector<std::string>{to_utf8(cand)};
+            }
+            return std::nullopt;
+        };
         if (const auto path = get_env("PATH")) {
             for (const auto& dir : split_path_list(*path)) {
-                for (const char* exe : {"python3.exe", "python.exe"}) {
-                    const fs::path cand = dir / exe;
-                    // WindowsApps holds zero-byte Microsoft Store aliases that open the Store instead of Python.
-                    if (contains_icase(to_utf8(cand), "windowsapps")) continue;
+                if (auto found = check_dir(dir)) return found;
+            }
+        }
+        for (const auto& dir : windows_extra_python_dirs()) {
+            if (auto found = check_dir(dir)) return found;
+        }
+        if (const auto py = find_in_path("py")) {
+            const std::string py_utf8 = to_utf8(*py);
+            if (!capture({py_utf8, "-3", "--version"}).empty()) {
+                return std::vector<std::string>{py_utf8, "-3"};
+            }
+        }
+        return std::nullopt;
+    } else {
+        if constexpr (kind() == Kind::MacOS) {
+            // Prefer Homebrew and python.org framework installs over the /usr/bin/python3 CLT shim.
+            for (const auto& dir : macos_extra_bin_dirs()) {
+                for (const char* name : {"python3", "python"}) {
+                    const fs::path cand = dir / name;
                     std::error_code ec;
                     if (fs::is_regular_file(cand, ec)) return std::vector<std::string>{to_utf8(cand)};
                 }
             }
         }
-        if (const auto py = find_in_path("py")) return std::vector<std::string>{to_utf8(*py), "-3"};
-        return std::nullopt;
-    } else {
-        if (const auto py3 = find_in_path("python3")) return std::vector<std::string>{to_utf8(*py3)};
+        if (const auto py3 = find_in_path("python3"); py3 && !is_unconfigured_macos_python_shim(*py3)) {
+            return std::vector<std::string>{to_utf8(*py3)};
+        }
         if (const auto py = find_in_path("python")) return std::vector<std::string>{to_utf8(*py)};
         return std::nullopt;
     }
@@ -90,7 +173,29 @@ std::optional<std::vector<std::string>> pio_python(const fs::path& home, const f
         std::error_code ec;
         if (fs::exists(py, ec)) return std::vector<std::string>{to_utf8(py)};
     }
-    if constexpr (kind() != Kind::Windows) {
+    if constexpr (kind() == Kind::Windows) {
+        if (!pio.empty()) {
+            std::error_code ec;
+            const fs::path sibling = pio.parent_path() / py_name;
+            if (fs::is_regular_file(sibling, ec)) return std::vector<std::string>{to_utf8(sibling)};
+            const fs::path parent_py = pio.parent_path().parent_path() / py_name;
+            if (fs::is_regular_file(parent_py, ec)) return std::vector<std::string>{to_utf8(parent_py)};
+        }
+        for (const auto& dir : windows_extra_python_dirs()) {
+            for (const char* exe : {"python3.exe", "python.exe"}) {
+                const fs::path cand = dir / exe;
+                if (contains_icase(to_utf8(cand), "windowsapps")) continue;
+                std::error_code ec;
+                if (fs::is_regular_file(cand, ec)) return std::vector<std::string>{to_utf8(cand)};
+            }
+        }
+        if (const auto py = find_in_path("py")) {
+            const std::string py_utf8 = to_utf8(*py);
+            if (!capture({py_utf8, "-3", "--version"}).empty()) {
+                return std::vector<std::string>{py_utf8, "-3"};
+            }
+        }
+    } else {
         if (pio.empty()) return std::nullopt;
         std::ifstream script(pio);
         std::string shebang;

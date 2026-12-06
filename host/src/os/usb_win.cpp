@@ -89,19 +89,26 @@ std::vector<UsbInfo> list_usb_devices() {
     for (DWORD index = 0; SetupDiEnumDeviceInfo(devs.handle, index, &dev_data); ++index) {
         const auto hw_ids = read_dev_reg_strings(devs.handle, &dev_data, SPDRP_HARDWAREID);
         std::optional<VidPid> vp;
+        bool is_composite_iface = false;
         for (const auto& hw : hw_ids) {
-            vp = parse_vid_pid(hw);
-            if (vp) break;
+            if (!vp) vp = parse_vid_pid(hw);
+            if (is_composite_usb_interface(hw)) is_composite_iface = true;
         }
-        if (!vp) continue;
+        if (!vp || is_composite_iface) continue;
+
+        const std::string instance_id = read_instance_id(devs.handle, &dev_data);
+        if (is_composite_usb_interface(instance_id)) continue;
 
         UsbInfo usb;
         usb.vid = std::move(vp->vid);
         usb.pid = std::move(vp->pid);
         usb.product = read_dev_reg_string(devs.handle, &dev_data, SPDRP_DEVICEDESC);
         usb.manufacturer = read_dev_reg_string(devs.handle, &dev_data, SPDRP_MFG);
-        usb.serial = parse_windows_serial(read_instance_id(devs.handle, &dev_data));
+        usb.serial = parse_windows_serial(instance_id);
         usb.location = read_dev_reg_string(devs.handle, &dev_data, SPDRP_LOCATION_INFORMATION);
+        if (usb.location.empty()) {
+            usb.location = read_dev_reg_string(devs.handle, &dev_data, SPDRP_LOCATION_PATHS);
+        }
         devices.push_back(std::move(usb));
     }
 

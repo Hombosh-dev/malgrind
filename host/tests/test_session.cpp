@@ -518,6 +518,112 @@ void v2_memcheck_allocs_errors_and_replay() {
     fs::remove_all(root);
 }
 
+void v2_board_reset_restarts_and_keeps_monotonic_timestamps() {
+    const auto root = fresh("malgrind_session_reset");
+    RunStore store(root / "runs");
+    Events ev;
+    auto source = std::make_unique<MemorySource>("reset-mem");
+    auto* src = source.get();
+    auto writer = store.create({.name = "reset", .settings = RunSettings{.rate_hz = 500}});
+    auto session = Session::live(std::move(source), std::move(writer), {}, root / "project", ev.sink());
+
+    const std::uint32_t caps = kCapSamples | kCapHeap | kCapTasks | kCapAllocs | kCapErrors;
+    HelloPayload sleeping{
+        .seq = 1,
+        .arch = Arch::Xtensa,
+        .ncores = 2,
+        .cpu_hz = 240'000'000,
+        .agent_ver = 2,
+        .caps = caps,
+        .state = 0,
+        .rate_hz = 500,
+        .analyses = 0,
+    };
+    src->push(make_hello_frame(sleeping));
+    assert(wait_for([&] { return decode_commands(src->written()).size() == 1; }));
+    assert(decode_commands(src->written())[0].cmd == kCmdStart);
+
+    HelloPayload running = sleeping;
+    running.seq = 2;
+    running.state = 1;
+    running.analyses = caps;
+    src->push(make_hello_frame(running));
+
+    const HeapRegion h1[] = {{kHeapInternal, 200'000, 120'000, 100'000, 64'000}};
+    const HeapRegion h2[] = {{kHeapInternal, 200'000, 110'000, 95'000, 50'000}};
+    src->push(make_heap_frame(3, 1000, h1));
+    src->push(make_heap_frame(4, 5000, h2));
+
+    TaskSample ts[1]{};
+    ts[0].handle = 0x10;
+    std::memcpy(ts[0].name, "app", 3);
+    ts[0].runtime = 500;
+    ts[0].stack_hwm = 1024;
+    src->push(make_tasks_frame(5, 5000, 500, ts));
+
+    const AllocEvent pre_alloc[] = {
+        {.op = 0, .t_ms = 4500, .addr = 0x3f801000, .size = 128, .depth = 1, .pcs = {0x400d1000}},
+    };
+    src->push(make_allocs_frame(6, pre_alloc));
+    const LeakEntry lost[] = {{.addr = 0x3f801000, .size = 128, .min_ref = 0, .cls = kLeakDefinite}};
+    src->push(make_leaks_frame(0, 4800, lost));
+
+    ErrorEvent pre_err{.seq = 7, .t_ms = 4900, .code = kErrHeapCorrupt, .arg = 0x1, .name = {}, .depth = 0, .pcs = {}};
+    std::memcpy(pre_err.name, "pre", 3);
+    src->push(make_error_frame(pre_err));
+
+    assert(wait_for([&] { return json::parse(session->memcheck_json())["errors"].size() == 1; }));
+
+    // Simulate a board reset: target reboots, sends HELLO(seq=1, state=0), and target clock restarts at 0.
+    src->push(make_hello_frame(sleeping));
+    assert(wait_for([&] { return decode_commands(src->written()).size() == 2; }));
+    assert(decode_commands(src->written())[1].cmd == kCmdStart);
+    assert(decode_commands(src->written())[1].rate_hz == 500);
+
+    src->push(make_hello_frame(running));
+    const HeapRegion h3[] = {{kHeapInternal, 200'000, 150'000, 140'000, 80'000}};
+    src->push(make_heap_frame(3, 500, h3));
+    src->push(make_tasks_frame(4, 500, 500, ts));
+
+    const AllocEvent post_alloc[] = {
+        {.op = 0, .t_ms = 600, .addr = 0x3f802000, .size = 64, .depth = 1, .pcs = {0x400d2000}},
+    };
+    src->push(make_allocs_frame(5, post_alloc));
+    src->push(make_leaks_frame(1, 700, lost));
+
+    ErrorEvent post_err{.seq = 6, .t_ms = 800, .code = kErrHeapCorrupt, .arg = 0x2, .name = {}, .depth = 0, .pcs = {}};
+    std::memcpy(post_err.name, "post", 4);
+    src->push(make_error_frame(post_err));
+
+    assert(wait_for([&] { return json::parse(session->memcheck_json())["errors"].size() == 2; }));
+
+    // Heap series timestamps must stay strictly monotonic: [1000, 5000, 5500].
+    const auto mem = json::parse(session->memory_json(kAll));
+    assert(mem["regions"].size() == 1);
+    const auto& pts = mem["regions"][0]["series"];
+    assert(pts.size() == 3);
+    assert(pts[0][0] == 1000 && pts[1][0] == 5000 && pts[2][0] == 5500);
+
+    // Memcheck scan and error timestamps must advance monotonically past the pre-reset max (5000).
+    const auto mc = json::parse(session->memcheck_json());
+    assert(mc["scan"]["t_ms"] == 5700);
+    assert(mc["errors"][0]["t_ms"] == 4900 && mc["errors"][1]["t_ms"] == 5800);
+
+    const std::string id = session->run_id();
+    src->close();
+    src = nullptr;
+    assert(wait_for([&] { return !ev.named("ended").empty(); }, 1000ms));
+    session.reset();
+
+    // Replay must produce the exact same monotonic timestamps.
+    Events replay_ev;
+    const auto replay = Session::replay(store, id, replay_ev.sink());
+    assert(replay);
+    assert(replay->memory_json(kAll) == mem.dump());
+    assert(replay->memcheck_json() == mc.dump());
+    fs::remove_all(root);
+}
+
 #ifndef _WIN32
 void pty_serial_records_live() {
     const auto root = fresh("malgrind_session_pty");
@@ -553,6 +659,7 @@ int main() {
     v2_hello_autostart_heap_tasks_and_replay();
     v2_stop_from_initially_sampling_stays_stopped();
     v2_memcheck_allocs_errors_and_replay();
+    v2_board_reset_restarts_and_keeps_monotonic_timestamps();
 #ifndef _WIN32
     pty_serial_records_live();
 #endif

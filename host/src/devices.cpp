@@ -2,7 +2,10 @@
 
 #include "families/family.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <set>
+#include <unordered_map>
 #include <utility>
 
 namespace malgrind::host {
@@ -24,6 +27,16 @@ std::string sanitize_id(std::string_view raw) {
             out.push_back('-');
         }
     }
+    return out;
+}
+
+std::string append_id_suffix(std::string_view base, std::string_view raw_suffix) {
+    const std::string suffix = sanitize_id(raw_suffix);
+    if (suffix.empty()) return std::string(base);
+    if (suffix.size() >= kMaxDeviceIdLen) return suffix.substr(0, kMaxDeviceIdLen);
+    const std::size_t max_base = kMaxDeviceIdLen - suffix.size();
+    std::string out(base.substr(0, std::min(base.size(), max_base)));
+    out += suffix;
     return out;
 }
 
@@ -81,6 +94,81 @@ Device device_from_port(os::PortInfo port) {
     return d;
 }
 
+void disambiguate_device_ids(std::vector<Device>& devices) {
+    auto count_ids = [&] {
+        std::unordered_map<std::string, std::size_t> counts;
+        counts.reserve(devices.size());
+        for (const auto& d : devices) ++counts[d.id];
+        return counts;
+    };
+
+    // Pass 1: append "-at-<location>" for colliding entries that have a USB location not already encoded.
+    {
+        const auto counts = count_ids();
+        bool any_dup = false;
+        for (const auto& [_, c] : counts) {
+            if (c > 1) {
+                any_dup = true;
+                break;
+            }
+        }
+        if (!any_dup) return;
+
+        for (auto& d : devices) {
+            if (counts.at(d.id) <= 1) continue;
+            if (!d.usb || d.usb->location.empty()) continue;
+            const std::string loc_suffix = "-at-" + sanitize_id(d.usb->location);
+            if (!d.id.ends_with(loc_suffix)) {
+                d.id = append_id_suffix(d.id, loc_suffix);
+            }
+        }
+    }
+
+    // Pass 2: append "-<name>" (or path) for remaining collisions when it differentiates entries in the group.
+    {
+        const auto counts = count_ids();
+        std::unordered_map<std::string, std::vector<std::size_t>> dup_groups;
+        for (std::size_t i = 0; i < devices.size(); ++i) {
+            if (counts.at(devices[i].id) > 1) dup_groups[devices[i].id].push_back(i);
+        }
+        for (const auto& [_, indices] : dup_groups) {
+            std::set<std::string> labels;
+            for (const std::size_t idx : indices) {
+                const auto& d = devices[idx];
+                const std::string& raw = !d.name.empty() ? d.name : d.path;
+                labels.insert(sanitize_id(raw));
+            }
+            if (labels.size() <= 1) continue; // all share the same label; numeric fallback is cleaner
+            for (const std::size_t idx : indices) {
+                auto& d = devices[idx];
+                const std::string& raw = !d.name.empty() ? d.name : d.path;
+                if (!raw.empty()) d.id = append_id_suffix(d.id, "-" + raw);
+            }
+        }
+    }
+
+    // Pass 3: deterministic numeric suffix "-<n>" guarantees strict uniqueness across all devices.
+    {
+        const auto counts = count_ids();
+        std::set<std::string> used;
+        for (const auto& d : devices) {
+            if (counts.at(d.id) == 1) used.insert(d.id);
+        }
+        std::unordered_map<std::string, std::size_t> next_n;
+        for (auto& d : devices) {
+            if (counts.at(d.id) <= 1) continue;
+            const std::string base = d.id;
+            std::size_t& n = next_n[base];
+            std::string candidate;
+            do {
+                ++n;
+                candidate = append_id_suffix(base, "-" + std::to_string(n));
+            } while (!used.insert(candidate).second);
+            d.id = std::move(candidate);
+        }
+    }
+}
+
 std::vector<Device> list_devices() {
     std::vector<Device> out;
     for (auto& p : os::list_serial_ports()) {
@@ -105,6 +193,7 @@ std::vector<Device> list_devices() {
         d.access = {};
         out.push_back(std::move(d));
     }
+    disambiguate_device_ids(out);
     return out;
 }
 

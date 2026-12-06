@@ -107,4 +107,70 @@ std::string parse_windows_serial(std::string_view instance_id) {
     return std::string(serial);
 }
 
+bool natural_port_less(std::string_view a, std::string_view b) noexcept {
+    auto is_digit = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (is_digit(a[i]) && is_digit(b[j])) {
+            const std::size_t ia_start = i;
+            while (i < a.size() && is_digit(a[i])) ++i;
+            const std::size_t jb_start = j;
+            while (j < b.size() && is_digit(b[j])) ++j;
+
+            std::size_t ia0 = ia_start;
+            while (ia0 < i && a[ia0] == '0') ++ia0;
+            std::size_t jb0 = jb_start;
+            while (jb0 < j && b[jb0] == '0') ++jb0;
+
+            const std::size_t len_a = i - ia0;
+            const std::size_t len_b = j - jb0;
+            if (len_a != len_b) return len_a < len_b;
+            const int cmp = a.substr(ia0, len_a).compare(b.substr(jb0, len_b));
+            if (cmp != 0) return cmp < 0;
+        } else {
+            if (a[i] != b[j]) {
+                return static_cast<unsigned char>(a[i]) < static_cast<unsigned char>(b[j]);
+            }
+            ++i;
+            ++j;
+        }
+    }
+    if (i != a.size() || j != b.size()) {
+        return i == a.size();
+    }
+    return a < b;
+}
+
+bool is_composite_usb_interface(std::string_view instance_or_hw_id) noexcept {
+    constexpr std::string_view kMarker = "&mi_";
+    if (instance_or_hw_id.size() < kMarker.size()) return false;
+    for (std::size_t i = 0; i + kMarker.size() <= instance_or_hw_id.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < kMarker.size(); ++j) {
+            if (std::tolower(static_cast<unsigned char>(instance_or_hw_id[i + j])) != kMarker[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+std::string normalize_windows_com_path(std::string_view path) {
+    if (path.size() < 4 || path.starts_with("\\\\")) return std::string(path);
+    std::string_view core = path;
+    if (core.back() == ':') core.remove_suffix(1);
+    if (core.size() < 4) return std::string(path);
+    const auto c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(core[0])));
+    const auto c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(core[1])));
+    const auto c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(core[2])));
+    if (c0 != 'c' || c1 != 'o' || c2 != 'm') return std::string(path);
+    for (std::size_t i = 3; i < core.size(); ++i) {
+        if (core[i] < '0' || core[i] > '9') return std::string(path);
+    }
+    return "\\\\.\\" + std::string(core);
+}
+
 } // namespace malgrind::host::os

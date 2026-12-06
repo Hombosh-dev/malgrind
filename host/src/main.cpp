@@ -48,7 +48,10 @@ constexpr std::string_view kServeUsage = "malgrind-cli serve [--data-dir DIR] [-
 
 int main(int argc, char** argv) {
     using namespace malgrind::host;
-    const std::vector<std::string> args(argv + 1, argv + argc);
+    const auto all_args = os::utf8_argv(argc, argv);
+    const std::vector<std::string> args = all_args.size() > 1
+        ? std::vector<std::string>(all_args.begin() + 1, all_args.end())
+        : std::vector<std::string>{};
     if (args.size() == 1 && (args[0] == "--version" || args[0] == "version")) {
         std::cout << "malgrind-cli " << MALGRIND_VERSION << "\n";
         return 0;

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -33,8 +34,13 @@ void tcp_loopback_echo_and_lifecycle_checks() {
     const std::uint16_t port = listener->port();
     assert(port != 0);
 
-    // No pending connection -> accept times out with nullopt.
+    // No pending connection -> accept times out with nullopt (including negative timeouts, clamped to 0).
     assert(!listener->accept(20).has_value());
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        assert(!listener->accept(-100).has_value());
+        assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+    }
 
     // Move TcpListener and verify handle transfers cleanly.
     os::TcpListener moved_listener = std::move(*listener);
@@ -50,10 +56,16 @@ void tcp_loopback_echo_and_lifecycle_checks() {
     assert(server_conn.has_value());
     assert(server_conn->valid());
 
-    // Nothing sent yet -> read timeout returns 0 (not nullopt).
+    // Nothing sent yet -> read timeout returns 0 (not nullopt), including negative timeout clamped to 0.
     std::array<char, 64> buf{};
     const auto timed_out = server_conn->read(buf, 30);
     assert(timed_out.has_value() && *timed_out == 0);
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto neg = server_conn->read(buf, -100);
+        assert(neg.has_value() && *neg == 0);
+        assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+    }
 
     // Echo client -> server -> client.
     const std::string_view msg = "hello malgrind socket";

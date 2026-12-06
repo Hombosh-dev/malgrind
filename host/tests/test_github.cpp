@@ -24,19 +24,29 @@ std::string slurp(const fs::path& file) {
 void accepts_repository_links() {
     const auto a = parse_github_url("https://github.com/Hombosh-dev/mcu-flamegraph");
     assert(a && a->url == "https://github.com/Hombosh-dev/mcu-flamegraph.git" && a->name == "mcu-flamegraph");
+    assert(parse_github_url("https://github.com/o/r.git")->name == "r");
     assert(parse_github_url("https://github.com/o/r.git/")->url == "https://github.com/o/r.git");
+    assert(parse_github_url("  https://github.com/o/r/  ")->name == "r");
     assert(parse_github_url("  https://github.com/o/r.js  \n")->name == "r.js");
     assert(parse_github_url("https://github.com/o/my_repo-2.0")->name == "my_repo-2.0");
+    const std::string max_len(100, 'a');
+    assert(parse_github_url("https://github.com/" + max_len + "/" + max_len)->name == max_len);
 }
 
 void refuses_everything_else() {
     for (const char* bad : {"", "github.com/o/r", "http://github.com/o/r", "https://gitlab.com/o/r", "https://github.com.evil.com/o/r",
-                            "https://github.com/o", "https://github.com/o/", "https://github.com//r", "https://github.com/o/r/tree/main",
-                            "https://github.com/o/..", "https://github.com/o/.hidden", "https://github.com/o/a..b", "https://github.com/-o/r",
+                            "https://github.com/o", "https://github.com/o/", "https://github.com//r", "https://github.com/o/r//",
+                            "https://github.com/o/r/tree/main", "https://github.com/o/r/blob/main/README.md",
+                            "https://github.com/o/.", "https://github.com/o/..", "https://github.com/o/.git", "https://github.com/o/.hidden",
+                            "https://github.com/o/a..b", "https://github.com/-o/r", "https://github.com/o-/r", "https://github.com/o/-r",
+                            "https://github.com/o_1/r", "https://github.com/o.1/r",
                             "file:///etc/passwd", "ext::sh -c touch% /tmp/x", "ssh://git@github.com/o/r", "git@github.com:o/r.git",
                             "--upload-pack=touch /tmp/x", "https://github.com/o/r --upload-pack=x", "https://github.com/o/r\nx",
-                            "https://github.com/o/r?x=1", "https://user:pw@github.com/o/r"})
+                            "https://github.com/o/r?x=1", "https://github.com/o/r#readme", "https://user:pw@github.com/o/r"})
         assert(!parse_github_url(bad) && bad);
+    const std::string too_long(101, 'a');
+    assert(!parse_github_url("https://github.com/" + too_long + "/r"));
+    assert(!parse_github_url("https://github.com/o/" + too_long));
 }
 
 struct FakeGit {
@@ -71,8 +81,8 @@ void clone_finds_the_project() {
     const auto project = clone_project(*parse_github_url("https://github.com/o/r"), dest, [&](std::string_view l) { lines.append(l).append("\n"); });
     assert(project == dest / "firmware/x" && fs::exists(project / "platformio.ini") && contains(lines, "Cloning into"));
     const auto log = slurp(fake.root / "log");
-    // https only, shallow, never a password prompt, and the link comes after `--` so it can never be read as an option
-    assert(contains(log, "-c protocol.allow=never -c protocol.https.allow=always clone --depth 1 --progress -- https://github.com/o/r.git " + os::to_utf8(dest)));
+    // https only, no symlinks, shallow, never a password prompt, and the link comes after `--` so it can never be read as an option
+    assert(contains(log, "-c protocol.allow=never -c protocol.https.allow=always -c core.symlinks=false clone --depth 1 --progress -- https://github.com/o/r.git " + os::to_utf8(dest)));
     assert(contains(log, "prompt=0"));
 }
 

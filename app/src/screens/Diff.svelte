@@ -197,14 +197,14 @@
     <div class="run-pill">
       <span class="badge">A - Baseline</span>
       <b class="run-name" title={runA.name || runA.id}>{runA.name || runA.id}</b>
-      <span class="muted meta">{formatDuration(runA.duration_ms)}</span>
+      <span class="muted meta">{formatDuration(diff?.a?.duration_ms ?? runA.duration_ms)}</span>
       {#if diff}<span class="samples">{diff.total_a.toLocaleString()} samples</span>{/if}
     </div>
     <span class="arrow muted" aria-hidden="true">-&gt;</span>
     <div class="run-pill">
       <span class="badge target">B - Target</span>
       <b class="run-name" title={runB.name || runB.id}>{runB.name || runB.id}</b>
-      <span class="muted meta">{formatDuration(runB.duration_ms)}</span>
+      <span class="muted meta">{formatDuration(diff?.b?.duration_ms ?? runB.duration_ms)}</span>
       {#if diff}<span class="samples">{diff.total_b.toLocaleString()} samples</span>{/if}
     </div>
     {#if loading}<span class="muted status">Updating...</span>{/if}

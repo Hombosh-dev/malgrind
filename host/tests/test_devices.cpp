@@ -3,8 +3,13 @@
 
 #include <cassert>
 #include <cstdio>
+#include <set>
 #include <string>
 #include <vector>
+
+namespace malgrind::host {
+void disambiguate_device_ids(std::vector<Device>& devices);
+}
 
 using namespace malgrind::host;
 
@@ -147,6 +152,50 @@ void family_hint_checks() {
     assert(device_from_port(no_usb).family_hint.empty());
 }
 
+void disambiguate_device_ids_checks() {
+    // 1. Factory duplicate serials ("0001") at different USB locations -> disambiguated by -at-<location>.
+    Device a = device_from_port({"/dev/ttyUSB0", "ttyUSB0", "", os::UsbInfo{"10c4", "ea60", "CP2102", "Silicon Labs", "0001", "1-1"}});
+    Device b = device_from_port({"/dev/ttyUSB1", "ttyUSB1", "", os::UsbInfo{"10c4", "ea60", "CP2102", "Silicon Labs", "0001", "1-2"}});
+    // 2. Dual-UART FT2232H: same serial AND same USB location, different port names -> disambiguated by -<name>.
+    Device ft0 = device_from_port({"/dev/ttyUSB2", "ttyUSB2", "", os::UsbInfo{"0403", "6010", "FT2232H", "FTDI", "FT123", "1-3"}});
+    Device ft1 = device_from_port({"/dev/ttyUSB3", "ttyUSB3", "", os::UsbInfo{"0403", "6010", "FT2232H", "FTDI", "FT123", "1-3"}});
+    // 3. Two identical serial-less, location-less probes -> disambiguated by -1 / -2.
+    Device p0;
+    p0.id = probe_device_id({"SEGGER J-Link", "1366", "0101", "", ""});
+    p0.kind = DeviceKind::Probe;
+    p0.name = "SEGGER J-Link";
+    p0.title = "SEGGER J-Link";
+    p0.usb = os::UsbInfo{"1366", "0101", "J-Link", "SEGGER", "", ""};
+    Device p1 = p0;
+    // 4. Already-unique device must remain unchanged.
+    Device uniq = device_from_port({"/dev/ttyACM0", "ttyACM0", "", os::UsbInfo{"303a", "1001", "USB JTAG", "Espressif", "UNIQUE9", "1-9"}});
+    const std::string uniq_orig = uniq.id;
+    // 5. Max-length (96 char) colliding IDs must stay <= 96 chars and unique.
+    Device long0 = device_from_port({"/dev/ttyUSB4", "ttyUSB4", "", os::UsbInfo{"10c4", "ea60", "CP2102", "Silicon Labs", std::string(100, 'X'), "2-1"}});
+    Device long1 = device_from_port({"/dev/ttyUSB5", "ttyUSB5", "", os::UsbInfo{"10c4", "ea60", "CP2102", "Silicon Labs", std::string(100, 'X'), "2-2"}});
+
+    std::vector<Device> list{a, b, ft0, ft1, p0, p1, uniq, long0, long1};
+    disambiguate_device_ids(list);
+
+    assert(list[0].id == "usb-10c4-ea60-sn-0001-at-1-1");
+    assert(list[1].id == "usb-10c4-ea60-sn-0001-at-1-2");
+    assert(list[2].id == "usb-0403-6010-sn-ft123-at-1-3-ttyusb2");
+    assert(list[3].id == "usb-0403-6010-sn-ft123-at-1-3-ttyusb3");
+    assert(list[4].id == "probe-1366-0101-segger-j-link-1");
+    assert(list[5].id == "probe-1366-0101-segger-j-link-2");
+    assert(list[6].id == uniq_orig);
+    assert(list[7].id != list[8].id);
+
+    std::set<std::string> seen;
+    for (const auto& d : list) {
+        assert(!d.id.empty() && d.id.size() <= 96);
+        assert(seen.insert(d.id).second);
+        // Every disambiguated device must resolve uniquely by its id.
+        const auto resolved = resolve_device(d.id, list);
+        assert(resolved && resolved->id == d.id);
+    }
+}
+
 void list_devices_smoke_check() {
     const auto devs = list_devices();
     for (const auto& d : devs) {
@@ -173,6 +222,7 @@ int main() {
     probe_device_id_checks();
     resolve_device_checks();
     family_hint_checks();
+    disambiguate_device_ids_checks();
     list_devices_smoke_check();
     std::puts("devices ok");
 }

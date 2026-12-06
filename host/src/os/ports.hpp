@@ -32,5 +32,8 @@ struct VidPid {
 };
 [[nodiscard]] std::optional<VidPid> parse_vid_pid(std::string_view hardware_id);
 [[nodiscard]] std::string parse_windows_serial(std::string_view instance_id);
+[[nodiscard]] bool natural_port_less(std::string_view a, std::string_view b) noexcept;
+[[nodiscard]] bool is_composite_usb_interface(std::string_view instance_or_hw_id) noexcept;
+[[nodiscard]] std::string normalize_windows_com_path(std::string_view path);
 
 } // namespace malgrind::host::os

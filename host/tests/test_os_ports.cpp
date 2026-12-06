@@ -1,5 +1,6 @@
 // OS serial port enumeration and pure hardware-id/instance-id parser self-checks.
 #include "os/ports.hpp"
+#include "os/process_internal.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace malgrind::host;
 namespace fs = std::filesystem;
@@ -61,6 +63,88 @@ void parse_windows_serial_checks() {
     assert(os::parse_windows_serial("USB\\\\0001").empty());
     assert(os::parse_windows_serial("\\\\0001").empty());
     assert(os::parse_windows_serial("USB\\VID_10C4&PID_EA60\\0001\\extra").empty());
+}
+
+void natural_port_less_checks() {
+    assert(os::natural_port_less("COM2", "COM10"));
+    assert(!os::natural_port_less("COM10", "COM2"));
+    assert(os::natural_port_less("ttyUSB2", "ttyUSB10"));
+    assert(!os::natural_port_less("ttyUSB10", "ttyUSB2"));
+    assert(os::natural_port_less("ttyACM0", "ttyUSB0"));
+    assert(!os::natural_port_less("COM5", "COM5"));
+
+    // Leading zeros and strict weak ordering across equal numeric values.
+    assert(os::natural_port_less("COM02", "COM2") != os::natural_port_less("COM2", "COM02"));
+    assert(os::natural_port_less("COM02", "COM10"));
+    assert(os::natural_port_less("COM99999999999999999999", "COM100000000000000000000"));
+
+    std::vector<std::string> names = {"COM10", "COM2", "COM1", "COM20", "COM3"};
+    std::ranges::sort(names, os::natural_port_less);
+    assert((names == std::vector<std::string>{"COM1", "COM2", "COM3", "COM10", "COM20"}));
+}
+
+void composite_usb_interface_checks() {
+    assert(os::is_composite_usb_interface("USB\\VID_303A&PID_1001&MI_00"));
+    assert(os::is_composite_usb_interface("usb\\vid_0403&pid_6010&mi_01"));
+    assert(os::is_composite_usb_interface("USB\\VID_0483&PID_374E&Mi_02\\6&1234ABCD&0&0002"));
+    assert(!os::is_composite_usb_interface("USB\\VID_10C4&PID_EA60\\0001"));
+    assert(!os::is_composite_usb_interface("USB\\VID_10C4&PID_EA60"));
+    assert(!os::is_composite_usb_interface(""));
+}
+
+void normalize_windows_com_path_checks() {
+    assert(os::normalize_windows_com_path("COM3") == "\\\\.\\COM3");
+    assert(os::normalize_windows_com_path("COM10") == "\\\\.\\COM10");
+    assert(os::normalize_windows_com_path("COM10:") == "\\\\.\\COM10");
+    assert(os::normalize_windows_com_path("com4:") == "\\\\.\\com4");
+    assert(os::normalize_windows_com_path("\\\\.\\COM10") == "\\\\.\\COM10");
+    assert(os::normalize_windows_com_path("COM") == "COM");
+    assert(os::normalize_windows_com_path("COM:") == "COM:");
+    assert(os::normalize_windows_com_path("COM1a") == "COM1a");
+    assert(os::normalize_windows_com_path("COM1::") == "COM1::");
+    assert(os::normalize_windows_com_path("/dev/ttyUSB0") == "/dev/ttyUSB0");
+    assert(os::normalize_windows_com_path("").empty());
+}
+
+void windows_process_helpers_checks() {
+    // PATHEXT candidates: extensionless, known PATHEXT ext, batch rejected, dotted names like python3.12.
+    assert((os::detail::windows_pathext_candidates("git", ".COM;.EXE;.BAT;.CMD") ==
+            std::vector<std::string>{"git.com", "git.exe"}));
+    assert((os::detail::windows_pathext_candidates("git.exe", ".COM;.EXE;.BAT;.CMD") ==
+            std::vector<std::string>{"git.exe"}));
+    assert((os::detail::windows_pathext_candidates("git.EXE", ".COM;.EXE;.BAT;.CMD") ==
+            std::vector<std::string>{"git.EXE"}));
+    assert(os::detail::windows_pathext_candidates("run.bat", ".COM;.EXE;.BAT;.CMD").empty());
+    assert(os::detail::windows_pathext_candidates("run.CMD", ".COM;.EXE;.BAT;.CMD").empty());
+    assert((os::detail::windows_pathext_candidates("python3.12", ".COM;.EXE;.BAT;.CMD") ==
+            std::vector<std::string>{"python3.12.com", "python3.12.exe", "python3.12"}));
+    assert((os::detail::windows_pathext_candidates("C:\\Python\\python3.12", "") ==
+            std::vector<std::string>{"C:\\Python\\python3.12.com", "C:\\Python\\python3.12.exe",
+                                     "C:\\Python\\python3.12"}));
+    assert(os::detail::windows_pathext_candidates("", ".EXE").empty());
+
+    // Environment block sorting: "=C:" drive entries first, case-insensitive uppercase key order.
+    std::vector<std::wstring> env = {
+        L"PATHEXT=.COM;.EXE",
+        L"FOO_BAR=2",
+        L"=D:=D:\\tmp",
+        L"APPDATA=C:\\Users\\a",
+        L"path=C:\\bin",
+        L"=C:=C:\\work",
+        L"FOOBAR=1",
+        L"!EXIT=0",
+    };
+    os::detail::sort_windows_env_entries(env);
+    assert((env == std::vector<std::wstring>{
+                       L"=C:=C:\\work",
+                       L"=D:=D:\\tmp",
+                       L"!EXIT=0",
+                       L"APPDATA=C:\\Users\\a",
+                       L"FOOBAR=1",
+                       L"FOO_BAR=2",
+                       L"path=C:\\bin",
+                       L"PATHEXT=.COM;.EXE",
+                   }));
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -149,7 +233,7 @@ void list_serial_ports_linux_checks() {
 
 void live_list_ports_smoke_check() {
     const auto ports = os::list_serial_ports();
-    assert(std::ranges::is_sorted(ports, {}, &os::PortInfo::name));
+    assert(std::ranges::is_sorted(ports, os::natural_port_less, &os::PortInfo::name));
 }
 
 } // namespace
@@ -157,6 +241,10 @@ void live_list_ports_smoke_check() {
 int main() {
     parse_vid_pid_checks();
     parse_windows_serial_checks();
+    natural_port_less_checks();
+    composite_usb_interface_checks();
+    normalize_windows_com_path_checks();
+    windows_process_helpers_checks();
 #if !defined(_WIN32) && !defined(__APPLE__)
     list_serial_ports_linux_checks();
 #endif

@@ -1,17 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { Sidecar, type Transport } from './sidecar';
+import { MAX_STDERR_CHARS, Sidecar, spawnSidecar, type SidecarExit, type SpawnableCommand, type Transport } from './sidecar';
 
 // A transport the test drives by hand: `sent` collects what the client wrote, `push` plays what the sidecar printed.
 function fake() {
   const sent: any[] = [];
   let data: (chunk: string) => void = () => {};
-  let exit: (code: number | null) => void = () => {};
+  let stderr: (chunk: string) => void = () => {};
+  let exit: (code: number | null, error?: string) => void = () => {};
   const transport: Transport = {
     write: async (line) => void sent.push(JSON.parse(line)),
     onData: (cb) => (data = cb),
+    onStderr: (cb) => (stderr = cb),
     onExit: (cb) => (exit = cb),
   };
-  return { transport, sent, push: (s: string) => data(s), exit: (c: number | null = 0) => exit(c) };
+  return {
+    transport,
+    sent,
+    push: (s: string) => data(s),
+    pushStderr: (s: string) => stderr(s),
+    exit: (c: number | null = 0, err?: string) => exit(c, err),
+  };
 }
 const line = (o: unknown) => JSON.stringify(o) + '\n';
 
@@ -89,5 +97,87 @@ describe('Sidecar', () => {
     const p = sc.call('a');
     f.push('some stray text\n' + line({ id: 1, ok: true, result: 1 }));
     expect(await p).toBe(1);
+  });
+
+  it('includes bounded stderr tail in exit error and notifies onExit on crash with pending request', async () => {
+    const f = fake();
+    const sc = new Sidecar(f.transport);
+    const exits: SidecarExit[] = [];
+    const off = sc.onExit((info) => exits.push(info));
+
+    const p = sc.call('snapshot');
+    f.pushStderr('first line\n');
+    f.pushStderr('fatal: segmentation fault\n');
+    f.exit(139);
+
+    await expect(p).rejects.toThrow(/sidecar exited \(code 139\)/);
+    await expect(p).rejects.toThrow(/fatal: segmentation fault/);
+    await expect(sc.call('after')).rejects.toThrow(/fatal: segmentation fault/);
+    expect(exits).toHaveLength(1);
+    expect(exits[0].code).toBe(139);
+    expect(exits[0].stderr).toContain('fatal: segmentation fault');
+    off();
+  });
+
+  it('bounds the retained stderr tail', async () => {
+    const f = fake();
+    const sc = new Sidecar(f.transport);
+    const exits: SidecarExit[] = [];
+    sc.onExit((info) => exits.push(info));
+
+    f.pushStderr('A'.repeat(MAX_STDERR_CHARS + 500) + 'TAIL_MARKER');
+    f.exit(1);
+
+    expect(exits).toHaveLength(1);
+    expect(exits[0].stderr.length).toBeLessThanOrEqual(MAX_STDERR_CHARS);
+    expect(exits[0].stderr.endsWith('TAIL_MARKER')).toBe(true);
+  });
+
+  it('handles immediate exit before/during spawn without losing stderr or exit notification', async () => {
+    let stdoutCb: ((chunk: string) => void) | null = null;
+    let stderrCb: ((chunk: string) => void) | null = null;
+    let closeCb: ((payload: { code: number | null }) => void) | null = null;
+    const order: string[] = [];
+
+    const cmd: SpawnableCommand = {
+      stdout: {
+        on: (_ev, cb) => {
+          order.push('stdout');
+          stdoutCb = cb;
+        },
+      },
+      stderr: {
+        on: (_ev, cb) => {
+          order.push('stderr');
+          stderrCb = cb;
+        },
+      },
+      on: (ev: 'close' | 'error', cb: any) => {
+        order.push(ev);
+        if (ev === 'close') closeCb = cb;
+      },
+      spawn: async () => {
+        order.push('spawn');
+        // Process writes stderr and exits before spawn() even resolves.
+        stderrCb?.('missing shared library');
+        closeCb?.({ code: 127 });
+        return { write: async () => {} };
+      },
+    };
+
+    const sc = await spawnSidecar(cmd);
+    expect(order.indexOf('stdout')).toBeLessThan(order.indexOf('spawn'));
+    expect(order.indexOf('stderr')).toBeLessThan(order.indexOf('spawn'));
+    expect(order.indexOf('close')).toBeLessThan(order.indexOf('spawn'));
+    expect(order.indexOf('error')).toBeLessThan(order.indexOf('spawn'));
+    expect(stdoutCb).not.toBeNull();
+
+    // Late onExit listener still receives the immediate exit info.
+    const exits: SidecarExit[] = [];
+    sc.onExit((info) => exits.push(info));
+    expect(exits).toHaveLength(1);
+    expect(exits[0].code).toBe(127);
+    expect(exits[0].stderr).toContain('missing shared library');
+    await expect(sc.call('hello')).rejects.toThrow(/missing shared library/);
   });
 });

@@ -72,6 +72,17 @@ void run_lines_checks() {
 
     assert(os::run_lines({}, {}, [](std::string_view) {}) == -1);
     assert(os::run_lines({"/no/such/malgrind_missing_program"}, {}, [](std::string_view) {}) != 0);
+
+    // env_add entries without '=' (or with empty key) are ignored safely.
+    {
+        std::vector<std::string> env_lines;
+        const int rc = os::run_lines(
+            {MALGRIND_HELPER_ECHO, "env-ok"},
+            {"MALFORMED_NO_EQUALS", "=EMPTY_KEY", "HELPER_VAR=clean"},
+            [&](std::string_view line) { env_lines.emplace_back(line); });
+        assert(rc == 0);
+        assert((env_lines == std::vector<std::string>{"env-ok", "HELPER_VAR=clean"}));
+    }
 }
 
 void capture_and_run_checks() {
@@ -96,6 +107,15 @@ void capture_and_run_checks() {
 
     assert(os::run({}) == -1);
     assert(os::run({"/no/such/malgrind_missing_program"}) != 0);
+
+    // POSIX: capture() redirects stdin to /dev/null so a child reading stdin gets immediate EOF.
+    if constexpr (os::kind() != os::Kind::Windows) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string eof_out = os::capture({"/bin/sh", "-c", "cat"});
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        assert(eof_out.empty());
+        assert(elapsed < std::chrono::seconds(2));
+    }
 }
 
 void find_in_path_and_batch_checks() {
@@ -249,6 +269,31 @@ void child_checks() {
         assert(!child->running());
         assert(child->wait() == -1);
         assert(elapsed >= 150ms && elapsed < 2000ms);
+    }
+
+    // POSIX: kill() signals the whole process group so grandchildren holding the pipe die and join_reader() does not hang.
+    if constexpr (os::kind() != os::Kind::Windows) {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool ready = false;
+        auto child = os::Child::spawn(
+            {"/bin/sh", "-c", "sleep 30 & echo ready; sleep 30"}, {}, [&](std::string_view l) {
+                if (l == "ready") {
+                    std::scoped_lock lock(mu);
+                    ready = true;
+                    cv.notify_all();
+                }
+            });
+        assert(child.has_value());
+        {
+            std::unique_lock lock(mu);
+            assert(cv.wait_for(lock, 1000ms, [&] { return ready; }));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        child->kill();
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        assert(!child->running());
+        assert(elapsed < 2000ms);
     }
 
     // Destructor and move-assignment kill still-running children cleanly

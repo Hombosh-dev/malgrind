@@ -45,27 +45,11 @@ bool has_batch_ext(std::string_view path) {
 }
 
 std::vector<fs::path> pathext_candidates(const std::string& name) {
-    const fs::path base = from_utf8(name);
-    if (base.has_extension()) {
-        if (is_batch_ext(to_utf8(base.extension()))) return {};
-        return {base};
-    }
-    std::vector<fs::path> out;
     const std::string pathext = get_env("PATHEXT").value_or(".COM;.EXE");
-    const std::string effective = pathext.empty() ? ".COM;.EXE" : pathext;
-    std::size_t pos = 0;
-    while (pos <= effective.size()) {
-        const auto next = effective.find(';', pos);
-        const auto raw = next == std::string::npos ? std::string_view(effective).substr(pos)
-                                                   : std::string_view(effective).substr(pos, next - pos);
-        if (!raw.empty()) {
-            std::string ext = raw.front() == '.' ? std::string(raw) : "." + std::string(raw);
-            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (!is_batch_ext(ext)) out.push_back(from_utf8(name + ext));
-        }
-        if (next == std::string::npos) break;
-        pos = next + 1;
-    }
+    const auto raw = detail::windows_pathext_candidates(name, pathext);
+    std::vector<fs::path> out;
+    out.reserve(raw.size());
+    for (const auto& cand : raw) out.push_back(from_utf8(cand));
     return out;
 }
 
@@ -80,9 +64,13 @@ std::optional<fs::path> resolve_program(const std::string& arg0) {
         std::error_code ec;
         if (fs::is_regular_file(p, ec)) {
             found = p;
-        } else if (!p.has_extension()) {
-            const fs::path with_exe = from_utf8(arg0 + ".exe");
-            if (fs::is_regular_file(with_exe, ec)) found = with_exe;
+        } else {
+            for (const auto& cand : pathext_candidates(arg0)) {
+                if (fs::is_regular_file(cand, ec)) {
+                    found = cand;
+                    break;
+                }
+            }
         }
     }
     if (!found || has_batch_ext(to_utf8(*found))) return std::nullopt;
@@ -184,9 +172,7 @@ std::vector<wchar_t> build_env_block(const std::vector<std::string>& env_add) {
     }
     for (auto& a : added) entries.push_back(std::move(a.entry));
 
-    std::ranges::sort(entries, [](const std::wstring& a, const std::wstring& b) {
-        return _wcsicmp(env_key(a).c_str(), env_key(b).c_str()) < 0;
-    });
+    detail::sort_windows_env_entries(entries);
 
     std::vector<wchar_t> block;
     for (const auto& entry : entries) {
@@ -206,8 +192,20 @@ UniqueHandle open_nul(DWORD access) {
     return UniqueHandle(CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
 }
 
+UniqueHandle create_kill_on_close_job() {
+    UniqueHandle job(CreateJobObjectW(nullptr, nullptr));
+    if (!job.valid()) return {};
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        return {};
+    }
+    return job;
+}
+
 struct SpawnedHandles {
     UniqueHandle process;
+    UniqueHandle job;
     UniqueHandle pipe_read;
 };
 
@@ -258,7 +256,8 @@ std::optional<SpawnedHandles> start_captured_process(const std::vector<std::stri
     std::vector<wchar_t> env_block = build_env_block(env_add);
     PROCESS_INFORMATION pi{};
     const BOOL ok = CreateProcessW(exe->native().c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                                   CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                                   CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT |
+                                       CREATE_SUSPENDED,
                                    env_block.data(), nullptr, &si.StartupInfo, &pi);
 
     // Close write ends in the parent right away so ReadFile sees EOF once the child finishes.
@@ -268,8 +267,22 @@ std::optional<SpawnedHandles> start_captured_process(const std::vector<std::stri
 
     if (!ok) return std::nullopt;
 
-    CloseHandle(pi.hThread);
-    return SpawnedHandles{UniqueHandle(pi.hProcess), std::move(pipe_read)};
+    UniqueHandle process(pi.hProcess);
+    UniqueHandle thread(pi.hThread);
+    UniqueHandle job = create_kill_on_close_job();
+    if (job.valid() && !AssignProcessToJobObject(job.get(), process.get())) {
+        job.reset();
+    }
+    if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
+        if (job.valid()) {
+            TerminateJobObject(job.get(), 1);
+        } else {
+            TerminateProcess(process.get(), 1);
+        }
+        return std::nullopt;
+    }
+    thread.reset();
+    return SpawnedHandles{std::move(process), std::move(job), std::move(pipe_read)};
 }
 
 template <typename Fn>
@@ -308,6 +321,7 @@ int wait_process_exit(HANDLE process) {
 struct Child::Impl {
     mutable std::mutex mu;
     UniqueHandle process;
+    UniqueHandle job;
     mutable bool exited = false;
     std::mutex join_mu;
     std::thread reader;
@@ -361,7 +375,13 @@ struct Child::Impl {
         bool terminated = false;
         {
             std::scoped_lock lock(mu);
-            if (process.valid() && !exited) {
+            if (job.valid()) {
+                TerminateJobObject(job.get(), 1);
+                job.reset();
+                if (process.valid() && !exited) {
+                    terminated = true;
+                }
+            } else if (process.valid() && !exited) {
                 if (WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0) {
                     exited = true;
                 } else {
@@ -391,6 +411,7 @@ std::optional<Child> Child::spawn(const std::vector<std::string>& argv, const st
     if (!spawned) return std::nullopt;
     auto impl = std::make_unique<Impl>();
     impl->process = std::move(spawned->process);
+    impl->job = std::move(spawned->job);
     impl->reader = std::thread(read_pipe_lines, std::move(spawned->pipe_read), std::move(on_line));
     return Child(std::move(impl));
 }
@@ -436,7 +457,10 @@ int run(const std::vector<std::string>& argv) {
     si.cb = sizeof(STARTUPINFOW);
     std::wstring cmd = windows_command_line(argv);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(exe->native().c_str(), cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) return -1;
+    if (!CreateProcessW(exe->native().c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                        &si, &pi)) {
+        return -1;
+    }
     UniqueHandle process(pi.hProcess);
     CloseHandle(pi.hThread);
     return wait_process_exit(process.get());

@@ -6,6 +6,10 @@ PortAccess port_access(const std::string& /*path*/) {
     return PortAccess{.ok = true, .group = {}, .in_group = false, .fixable = false};
 }
 
+std::string lookup_group_name(unsigned int /*gid*/, std::size_t /*initial_buf_size*/) {
+    return {};
+}
+
 bool can_grant_access() { return false; }
 
 std::optional<Invocation> grant_access_command(const std::string& /*path*/, const std::string& /*user*/,

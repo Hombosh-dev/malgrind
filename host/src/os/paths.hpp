@@ -47,6 +47,7 @@ inline constexpr char kPathListSep = kind() == Kind::Windows ? ';' : ':';
 
 [[nodiscard]] std::string to_utf8(const std::filesystem::path& p);
 [[nodiscard]] std::filesystem::path from_utf8(std::string_view s);
+[[nodiscard]] std::vector<std::string> utf8_argv(int argc, char** argv);
 
 [[nodiscard]] std::tm utc_tm(std::time_t t);
 [[nodiscard]] std::tm local_tm(std::time_t t);

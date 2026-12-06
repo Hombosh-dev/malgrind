@@ -2,10 +2,15 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 
 #include <algorithm>
 #include <limits>
 #include <utility>
+
+#ifndef WSA_FLAG_NO_HANDLE_INHERIT
+#define WSA_FLAG_NO_HANDLE_INHERIT 0x80
+#endif
 
 namespace malgrind::host::os {
 
@@ -15,6 +20,20 @@ static_assert(static_cast<std::uintptr_t>(INVALID_SOCKET) == ~std::uintptr_t{0})
 namespace {
 
 constexpr std::uintptr_t kInvalid = ~std::uintptr_t{0};
+constexpr DWORD kSendTimeoutMs = 5000;
+
+int clamp_timeout_ms(int timeout_ms) noexcept {
+    return timeout_ms < 0 ? 0 : timeout_ms;
+}
+
+SOCKET create_tcp_socket() {
+    return ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+}
+
+void configure_stream_socket(SOCKET s) noexcept {
+    const DWORD snd_timeout_ms = kSendTimeoutMs;
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&snd_timeout_ms), sizeof(snd_timeout_ms));
+}
 
 struct WsaGuard {
     bool ok = false;
@@ -66,7 +85,7 @@ TcpStream::~TcpStream() {
 
 std::optional<TcpStream> TcpStream::connect_loopback(std::uint16_t port, int timeout_ms) {
     if (!ensure_wsa()) return std::nullopt;
-    const SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    const SOCKET s = create_tcp_socket();
     if (s == INVALID_SOCKET) return std::nullopt;
 
     u_long non_blocking = 1;
@@ -87,11 +106,18 @@ std::optional<TcpStream> TcpStream::connect_loopback(std::uint16_t port, int tim
             ::closesocket(s);
             return std::nullopt;
         }
-        WSAPOLLFD pfd{};
-        pfd.fd = s;
-        pfd.events = POLLWRNORM;
-        const int prc = ::WSAPoll(&pfd, 1, timeout_ms);
-        if (prc <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) || !(pfd.revents & POLLWRNORM)) {
+        const int clamped_ms = clamp_timeout_ms(timeout_ms);
+        fd_set writefds;
+        fd_set exceptfds;
+        FD_ZERO(&writefds);
+        FD_ZERO(&exceptfds);
+        FD_SET(s, &writefds);
+        FD_SET(s, &exceptfds);
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(clamped_ms / 1000);
+        tv.tv_usec = static_cast<long>((clamped_ms % 1000) * 1000);
+        const int src = ::select(0, nullptr, &writefds, &exceptfds, &tv);
+        if (src <= 0 || FD_ISSET(s, &exceptfds) || !FD_ISSET(s, &writefds)) {
             ::closesocket(s);
             return std::nullopt;
         }
@@ -108,6 +134,7 @@ std::optional<TcpStream> TcpStream::connect_loopback(std::uint16_t port, int tim
         ::closesocket(s);
         return std::nullopt;
     }
+    configure_stream_socket(s);
     return TcpStream(from_socket(s));
 }
 
@@ -118,7 +145,7 @@ std::optional<std::size_t> TcpStream::read(std::span<char> out, int timeout_ms) 
     WSAPOLLFD pfd{};
     pfd.fd = to_socket(handle_);
     pfd.events = POLLRDNORM;
-    const int prc = ::WSAPoll(&pfd, 1, timeout_ms);
+    const int prc = ::WSAPoll(&pfd, 1, clamp_timeout_ms(timeout_ms));
     if (prc == 0) return std::size_t{0};
     if (prc < 0) return std::nullopt;
     if (pfd.revents & (POLLERR | POLLNVAL)) return std::nullopt;
@@ -161,7 +188,7 @@ TcpListener::~TcpListener() {
 
 std::optional<TcpListener> TcpListener::bind_loopback(std::uint16_t port) {
     if (!ensure_wsa()) return std::nullopt;
-    const SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    const SOCKET s = create_tcp_socket();
     if (s == INVALID_SOCKET) return std::nullopt;
 
     const BOOL exclusive = TRUE;
@@ -192,13 +219,15 @@ std::optional<TcpStream> TcpListener::accept(int timeout_ms) {
     WSAPOLLFD pfd{};
     pfd.fd = to_socket(handle_);
     pfd.events = POLLRDNORM;
-    const int prc = ::WSAPoll(&pfd, 1, timeout_ms);
+    const int prc = ::WSAPoll(&pfd, 1, clamp_timeout_ms(timeout_ms));
     if (prc <= 0) return std::nullopt;
     if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return std::nullopt;
     if (!(pfd.revents & POLLRDNORM)) return std::nullopt;
 
     const SOCKET client = ::accept(to_socket(handle_), nullptr, nullptr);
     if (client == INVALID_SOCKET) return std::nullopt;
+    ::SetHandleInformation(reinterpret_cast<HANDLE>(client), HANDLE_FLAG_INHERIT, 0);
+    configure_stream_socket(client);
     return TcpStream(from_socket(client));
 }
 

@@ -1,21 +1,28 @@
 #include "github.hpp"
 
 #include <algorithm>
-#include <cctype>
 
 namespace malgrind::host {
 
 namespace {
 
+bool is_ascii_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+bool is_ascii_alnum(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
 bool name_char(unsigned char c, bool allow_dot_underscore) {
-    return std::isalnum(c) || c == '-' || (allow_dot_underscore && (c == '.' || c == '_'));
+    return is_ascii_alnum(c) || c == '-' || (allow_dot_underscore && (c == '.' || c == '_'));
 }
 
 } // namespace
 
 std::optional<GithubRepo> parse_github_url(std::string_view text) {
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    while (!text.empty() && is_ascii_space(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && is_ascii_space(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
     constexpr std::string_view prefix = "https://github.com/";
     if (!text.starts_with(prefix)) return std::nullopt;
     text.remove_prefix(prefix.size());

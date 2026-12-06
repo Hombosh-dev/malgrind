@@ -7,7 +7,6 @@
 #include <cfgmgr32.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -124,22 +123,6 @@ std::string read_parent_instance_id(DEVINST dev_inst) {
     return wide_to_utf8(std::wstring_view(buf.data(), static_cast<std::size_t>(nul - buf.begin())));
 }
 
-bool contains_mi_marker(std::string_view s) {
-    constexpr std::string_view kMarker = "&mi_";
-    if (s.size() < kMarker.size()) return false;
-    for (std::size_t i = 0; i + kMarker.size() <= s.size(); ++i) {
-        bool match = true;
-        for (std::size_t j = 0; j < kMarker.size(); ++j) {
-            if (std::tolower(static_cast<unsigned char>(s[i + j])) != kMarker[j]) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return true;
-    }
-    return false;
-}
-
 } // namespace
 
 std::vector<PortInfo> list_serial_ports() {
@@ -158,7 +141,7 @@ std::vector<PortInfo> list_serial_ports() {
         bool is_composite_iface = false;
         for (const auto& hw : hw_ids) {
             if (!vp) vp = parse_vid_pid(hw);
-            if (contains_mi_marker(hw)) is_composite_iface = true;
+            if (is_composite_usb_interface(hw)) is_composite_iface = true;
         }
         if (!vp) continue; // skip non-USB ports (ACPI, Bluetooth, virtual)
 
@@ -178,6 +161,9 @@ std::vector<PortInfo> list_serial_ports() {
         usb.manufacturer = read_dev_reg_string(devs.handle, &dev_data, SPDRP_MFG);
         usb.serial = std::move(serial);
         usb.location = read_dev_reg_string(devs.handle, &dev_data, SPDRP_LOCATION_INFORMATION);
+        if (usb.location.empty()) {
+            usb.location = read_dev_reg_string(devs.handle, &dev_data, SPDRP_LOCATION_PATHS);
+        }
 
         ports.push_back(PortInfo{
             *name,
@@ -187,7 +173,7 @@ std::vector<PortInfo> list_serial_ports() {
         });
     }
 
-    std::ranges::sort(ports, {}, &PortInfo::name);
+    std::ranges::sort(ports, natural_port_less, &PortInfo::name);
     return ports;
 }
 
