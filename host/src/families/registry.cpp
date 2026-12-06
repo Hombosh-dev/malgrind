@@ -61,6 +61,8 @@ const Family* family_by_id(std::string_view id) {
 }
 
 const Family* family_for_arch(Arch arch) {
+    if (arch == Arch::ArmV6M) return &rp2040_family();
+    if (arch == Arch::ArmV7M) return &stm32_family();
     for (const Family* f : all_families()) {
         if (f->handles_arch(arch)) return f;
     }

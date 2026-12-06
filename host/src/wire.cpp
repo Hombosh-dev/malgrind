@@ -238,6 +238,7 @@ std::string_view arch_name(Arch arch) noexcept {
         case Arch::Xtensa: return "xtensa";
         case Arch::ArmV7M: return "armv7m";
         case Arch::RiscV32: return "riscv32";
+        case Arch::ArmV6M: return "armv6m";
     }
     return "unknown";
 }

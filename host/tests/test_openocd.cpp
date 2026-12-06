@@ -99,20 +99,36 @@ void find_openocd_checks() {
     assert(found.has_value());
     assert(found->scripts == depth3_scripts);
 
-    // 3. Explicit package and tool-openocd* fallback under PLATFORMIO_CORE_DIR.
+    // 3. Exact package or package@version matching under PLATFORMIO_CORE_DIR:
+    //    default "tool-openocd" must NEVER match "tool-openocd-esp32" or "tool-openocd-alt".
     const auto custom_core = root / "custom_core";
     const auto alt_pkg = custom_core / "packages/tool-openocd-alt";
     const auto alt_exe = alt_pkg / "bin" / os::exe_name("openocd");
     const auto alt_scripts = alt_pkg / "openocd/scripts";
     write_file(alt_exe);
     write_file(alt_scripts / "interface/stlink.cfg");
+    const auto esp_unversioned = custom_core / "packages/tool-openocd-esp32";
+    write_file(esp_unversioned / "bin" / os::exe_name("openocd"));
+    write_file(esp_unversioned / "share/openocd/scripts/interface/esp_usb_jtag.cfg");
     os::set_env("PLATFORMIO_CORE_DIR", os::to_utf8(custom_core));
 
-    // Default package "tool-openocd" falls back to tool-openocd* in custom_core before home/.platformio.
+    // Default "tool-openocd" skips tool-openocd-alt and tool-openocd-esp32 in custom_core,
+    // falling through to exact tool-openocd in home/.platformio.
     found = find_openocd(home);
     assert(found.has_value());
-    assert(found->exe == alt_exe);
-    assert(found->scripts == alt_scripts);
+    assert(found->exe == pkg_exe);
+    assert(found->scripts == depth3_scripts);
+
+    // Versioned "tool-openocd@*" in custom_core DOES match default "tool-openocd".
+    const auto ver_pkg = custom_core / "packages/tool-openocd@2.1100.211028";
+    const auto ver_exe = ver_pkg / "bin" / os::exe_name("openocd");
+    const auto ver_scripts = ver_pkg / "scripts";
+    write_file(ver_exe);
+    write_file(ver_scripts / "interface/stlink.cfg");
+    found = find_openocd(home);
+    assert(found.has_value());
+    assert(found->exe == ver_exe);
+    assert(found->scripts == ver_scripts);
 
     // Explicit non-matching package does not match tool-openocd*.
     assert(!find_openocd(home, "tool-openocd-missing").has_value());
@@ -141,6 +157,7 @@ void find_openocd_checks() {
     assert(found->scripts == alt_scripts);
 
     // Versioned explicit package also takes precedence over PATH, and falls back to PATH if missing.
+    fs::remove_all(esp_unversioned);
     const auto esp_pkg = custom_core / "packages/tool-openocd-esp32@20241016";
     const auto esp_exe = esp_pkg / "bin" / os::exe_name("openocd");
     const auto esp_scripts = esp_pkg / "share/openocd/scripts";
@@ -217,17 +234,7 @@ void mock_listener_connect_and_call_checks() {
         assert(ocd.call("ping", 1000) == "pong");
         assert(ocd.call("empty", 1000).empty());
 
-        // Timeout throws without breaking subsequent calls or shutdown.
-        bool timed_out = false;
-        try {
-            (void)ocd.call("slow", 40);
-        } catch (const std::runtime_error& e) {
-            timed_out = contains(e.what(), "timed out");
-        }
-        assert(timed_out);
-        assert(ocd.call("after_timeout", 1000) == "recovered");
-
-        // Embedded delimiter rejected.
+        // Embedded delimiter rejected without breaking connection.
         bool bad_arg = false;
         try {
             (void)ocd.call("bad\x1a" "cmd", 100);
@@ -239,6 +246,55 @@ void mock_listener_connect_and_call_checks() {
 
     server.join();
     assert(saw_shutdown);
+
+    // Timeout desync guard: on timeout, socket is closed/invalidated and codec buffer cleared so a late reply
+    // cannot desync subsequent calls.
+    {
+        auto listener_to = os::TcpListener::bind_loopback(0);
+        assert(listener_to.has_value());
+        const std::uint16_t port_to = listener_to->port();
+        std::thread server_to([&] {
+            auto conn = listener_to->accept(2000);
+            assert(conn.has_value());
+            TclRpcCodec codec;
+            std::array<char, 512> buf{};
+            for (;;) {
+                const auto n = conn->read(buf, 1000);
+                if (!n || *n == 0) break;
+                for (auto cmd = codec.feed(std::string_view(buf.data(), *n)); cmd; cmd = codec.feed({})) {
+                    if (*cmd == "slow") {
+                        // Send partial bytes then sleep past client timeout before sending late delimiter.
+                        (void)conn->write_all("stale_");
+                        std::this_thread::sleep_for(100ms);
+                        (void)conn->write_all("reply\x1a");
+                        return;
+                    }
+                }
+            }
+        });
+
+        {
+            OpenOcd ocd = OpenOcd::connect(port_to, 1000);
+            bool timed_out = false;
+            try {
+                (void)ocd.call("slow", 40);
+            } catch (const std::runtime_error& e) {
+                timed_out = contains(e.what(), "timed out");
+            }
+            assert(timed_out);
+
+            // Wait until server would have sent the late reply; next call must fail as disconnected, never return "stale_reply".
+            std::this_thread::sleep_for(120ms);
+            bool disconnected = false;
+            try {
+                (void)ocd.call("ping", 200);
+            } catch (const std::runtime_error& e) {
+                disconnected = contains(e.what(), "not connected");
+            }
+            assert(disconnected);
+        }
+        server_to.join();
+    }
 
     // Closed server mid-call throws cleanly.
     auto listener2 = os::TcpListener::bind_loopback(0);
@@ -302,6 +358,13 @@ void fake_tool_end_to_end_checks() {
             assert(ocd.call("version") == "Open On-Chip Debugger 0.12.0");
             assert(ocd.call("echo hello world") == "hello world");
             assert(ocd.call("mrw 0xE000101C") == "0x08001234");
+            // capture { ... } wrapping unwraps cleanly in fake_tool
+            assert(contains(ocd.call("capture { mdw 0xE0042000 }"), "0xe0042000: 10076413"));
+            assert(contains(ocd.call("capture { mdw 0xE0044000 }"), "0xe0044000: 10076413"));
+            assert(contains(ocd.call("capture { dap info }"), "IDCODE"));
+            assert(contains(ocd.call("capture { flash probe 0 }"), "stm32f4x"));
+            assert(contains(ocd.call("capture { flash banks }"), "size 0x00080000"));
+            assert(contains(ocd.call("capture { reg pc }"), "0x400d1000"));
 
             bool timed_out = false;
             try {
@@ -310,6 +373,13 @@ void fake_tool_end_to_end_checks() {
                 timed_out = contains(e.what(), "timed out");
             }
             assert(timed_out);
+            bool disconnected = false;
+            try {
+                (void)ocd.call("version", 100);
+            } catch (const std::runtime_error& e) {
+                disconnected = contains(e.what(), "not connected");
+            }
+            assert(disconnected);
             assert(!ocd.recent_lines().empty());
         }
         const auto elapsed = std::chrono::steady_clock::now() - t0;

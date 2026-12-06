@@ -4,11 +4,20 @@
 // because pre-main constructors execute before SystemClock_Config(), HAL_Init(), and peripheral setup.
 // SysTick_Handler is wrapped via `-Wl,--wrap=SysTick_Handler` so we extract the hardware-stacked
 // ExceptionFrame before any compiler prologue alters SP/LR and then tail-chain __real_SysTick_Handler.
+// If firmware relocates SCB->VTOR into SRAM (>= 0x20000000) at runtime, we also patch entry #15
+// (SysTick) in the RAM vector table and chain the previous handler cleanly.
 #include "malgrind/platform/cortexm.hpp"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+
+#if (defined(__arm__) || defined(__thumb__)) && __has_include(<malloc.h>)
+#include <malloc.h>
+#define MALGRIND_STM32_HAS_MALLINFO 1
+#else
+#define MALGRIND_STM32_HAS_MALLINFO 0
+#endif
 
 #if defined(ARDUINO)
 #include <Arduino.h>
@@ -56,6 +65,10 @@
 #define MALGRIND_START_SAMPLING 1
 #endif
 
+#ifndef MALGRIND_STM32_ARDUINO_SERIAL
+#define MALGRIND_STM32_ARDUINO_SERIAL Serial
+#endif
+
 // Marker searched by the host (kStm32AgentMarkerV2) so flash backup skips images that already hold the agent.
 extern "C" [[gnu::used]] const char malgrind_agent_marker[] = "malgrind-agent-v2";
 
@@ -70,24 +83,39 @@ void malgrind_stm32_poll() noexcept;
 
 #if defined(USE_HAL_DRIVER) && defined(HAL_UART_MODULE_ENABLED)
 extern "C" {
+[[gnu::weak]] extern UART_HandleTypeDef huart1;
 [[gnu::weak]] extern UART_HandleTypeDef huart2;
 [[gnu::weak]] extern UART_HandleTypeDef huart3;
-[[gnu::weak]] extern UART_HandleTypeDef huart1;
+[[gnu::weak]] extern UART_HandleTypeDef huart4;
+[[gnu::weak]] extern UART_HandleTypeDef huart5;
+[[gnu::weak]] extern UART_HandleTypeDef huart6;
 [[gnu::weak]] extern UART_HandleTypeDef hlpuart1;
 [[gnu::weak]] UART_HandleTypeDef* malgrind_stm32_uart() {
-    UART_HandleTypeDef* const candidates[] = {&huart2, &huart3, &huart1, &hlpuart1};
+#ifdef MALGRIND_STM32_UART_HANDLE
+    UART_HandleTypeDef* const selected = &MALGRIND_STM32_UART_HANDLE;
+    if (selected != nullptr && selected->Instance != nullptr && selected->gState != HAL_UART_STATE_RESET) {
+        return selected;
+    }
+    return nullptr;
+#else
+    UART_HandleTypeDef* const candidates[] = {&huart2, &huart3, &huart1, &huart4, &huart5, &huart6, &hlpuart1};
     for (UART_HandleTypeDef* h : candidates) {
         if (h != nullptr && h->Instance != nullptr && h->gState != HAL_UART_STATE_RESET) {
             return h;
         }
     }
     return nullptr;
+#endif
 }
 }
 #endif
 
 #if defined(__arm__) || defined(__thumb__)
 extern "C" [[gnu::weak]] extern std::uint32_t SystemCoreClock;
+extern "C" [[gnu::weak]] extern char _end;
+extern "C" [[gnu::weak]] extern char _estack;
+extern "C" void __wrap_SysTick_Handler() noexcept;
+extern "C" void __real_SysTick_Handler() noexcept;
 #endif
 
 namespace {
@@ -95,14 +123,21 @@ namespace {
 constexpr std::uint32_t kIsrPollGateMs = 50;
 constexpr std::uint32_t kMainPollLeaseMs = 500;
 constexpr std::uint32_t kBootClockReinitWindowMs = 500;
+constexpr std::size_t kTxRingSize = 2048; // power of two
+constexpr std::uint32_t kScbVtorAddr = 0xE000ED08u;
+constexpr std::uint32_t kSramBaseAddr = 0x20000000u;
+constexpr std::size_t kSysTickVectorIndex = 15;
+
 constexpr std::uint16_t kInitRateHz =
     (MALGRIND_RATE_HZ) != 0 ? static_cast<std::uint16_t>(MALGRIND_RATE_HZ) : static_cast<std::uint16_t>(997);
 constexpr bool kStartSampling = (MALGRIND_START_SAMPLING) != 0;
 
 #if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_8M_BASE__)
 constexpr bool kHasDwtCyccnt = false;
+constexpr malgrind::Arch kStm32Arch = malgrind::Arch::ArmV6M;
 #else
 constexpr bool kHasDwtCyccnt = true;
+constexpr malgrind::Arch kStm32Arch = malgrind::Arch::ArmV7M;
 #endif
 
 std::atomic<std::uint32_t> g_tick_ms{0};
@@ -112,6 +147,186 @@ std::atomic<bool> g_has_main_poll{false};
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_in_poll{false};
 std::uint32_t g_init_cpu_hz = 0;
+
+// Non-blocking 2 KiB TX ring buffer used when polling from SysTick ISR so UART never blocks in ISR.
+std::uint8_t g_tx_ring[kTxRingSize]{};
+std::uint16_t g_tx_head = 0;
+std::uint16_t g_tx_tail = 0;
+
+#if defined(__arm__) || defined(__thumb__)
+extern "C" [[gnu::used]] std::uint32_t malgrind_stm32_next_systick = 0;
+std::uint32_t g_patched_vtor = 0;
+#endif
+
+// PRIMASK-guarded helpers so ARMv6-M / ARMv8-M Baseline (STM32F0/G0/L0) link without libatomic.
+inline std::uint32_t irq_save() noexcept {
+#if defined(__arm__) || defined(__thumb__)
+    std::uint32_t primask = 0;
+    __asm__ volatile("mrs %0, primask\ncpsid i" : "=r"(primask)::"memory");
+    return primask;
+#else
+    return 0u;
+#endif
+}
+
+inline void irq_restore(std::uint32_t primask) noexcept {
+#if defined(__arm__) || defined(__thumb__)
+    __asm__ volatile("msr primask, %0" ::"r"(primask) : "memory");
+#else
+    (void)primask;
+#endif
+}
+
+inline std::uint32_t tick_inc() noexcept {
+#if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_8M_BASE__)
+    const std::uint32_t primask = irq_save();
+    const std::uint32_t next = g_tick_ms.load(std::memory_order_relaxed) + 1u;
+    g_tick_ms.store(next, std::memory_order_relaxed);
+    irq_restore(primask);
+    return next;
+#else
+    return g_tick_ms.fetch_add(1u, std::memory_order_relaxed) + 1u;
+#endif
+}
+
+inline bool try_enter_poll() noexcept {
+#if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_8M_BASE__)
+    const std::uint32_t primask = irq_save();
+    const bool busy = g_in_poll.load(std::memory_order_relaxed);
+    if (!busy) {
+        g_in_poll.store(true, std::memory_order_relaxed);
+    }
+    irq_restore(primask);
+    return !busy;
+#else
+    return !g_in_poll.exchange(true, std::memory_order_acq_rel);
+#endif
+}
+
+inline void exit_poll() noexcept {
+    g_in_poll.store(false, std::memory_order_release);
+}
+
+inline bool in_isr_context() noexcept {
+#if defined(__arm__) || defined(__thumb__)
+    std::uint32_t ipsr = 0;
+    __asm__ volatile("mrs %0, ipsr" : "=r"(ipsr));
+    return (ipsr & 0x1FFu) != 0u;
+#else
+    return false;
+#endif
+}
+
+std::size_t tx_ring_push(const std::uint8_t* data, std::size_t len) noexcept {
+    const std::uint32_t primask = irq_save();
+    std::size_t pushed = 0;
+    while (pushed < len) {
+        const std::uint16_t next = static_cast<std::uint16_t>((g_tx_head + 1u) & (kTxRingSize - 1u));
+        if (next == g_tx_tail) break;
+        g_tx_ring[g_tx_head] = data[pushed++];
+        g_tx_head = next;
+    }
+    irq_restore(primask);
+    return pushed;
+}
+
+#if defined(USE_HAL_DRIVER) && defined(HAL_UART_MODULE_ENABLED)
+template <class UartReg>
+inline void hal_uart_write_byte(UartReg* reg, std::uint8_t b) noexcept {
+    if constexpr (requires { reg->TDR; }) {
+        reg->TDR = b;
+    } else {
+        reg->DR = b;
+    }
+}
+
+template <class UartReg>
+inline std::uint8_t hal_uart_read_byte(UartReg* reg) noexcept {
+    if constexpr (requires { reg->RDR; }) {
+        return static_cast<std::uint8_t>(reg->RDR & 0xFFu);
+    } else {
+        return static_cast<std::uint8_t>(reg->DR & 0xFFu);
+    }
+}
+#endif
+
+void tx_ring_drain_nonblocking() noexcept {
+    const std::uint32_t primask = irq_save();
+    if (g_tx_head == g_tx_tail) {
+        irq_restore(primask);
+        return;
+    }
+#if defined(ARDUINO) && !defined(NO_SERIAL)
+    if (MALGRIND_STM32_ARDUINO_SERIAL) {
+        int avail = MALGRIND_STM32_ARDUINO_SERIAL.availableForWrite();
+        while (avail > 0 && g_tx_head != g_tx_tail) {
+            const std::uint8_t b = g_tx_ring[g_tx_tail];
+            g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
+            MALGRIND_STM32_ARDUINO_SERIAL.write(b);
+            --avail;
+        }
+    }
+#elif defined(USE_HAL_DRIVER) && defined(HAL_UART_MODULE_ENABLED)
+    UART_HandleTypeDef* const h = malgrind_stm32_uart();
+    if (h != nullptr && h->Instance != nullptr && h->gState != HAL_UART_STATE_RESET) {
+        // Bound register writes per drain so we never spin in ISR waiting on baud clock.
+        for (unsigned burst = 0; burst < 16u && g_tx_head != g_tx_tail; ++burst) {
+            if (!__HAL_UART_GET_FLAG(h, UART_FLAG_TXE)) break;
+            const std::uint8_t b = g_tx_ring[g_tx_tail];
+            g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
+            hal_uart_write_byte(h->Instance, b);
+        }
+    }
+#endif
+    irq_restore(primask);
+}
+
+void maybe_patch_ram_vtor() noexcept {
+#if defined(__arm__) || defined(__thumb__)
+    const std::uint32_t vtor = *reinterpret_cast<const volatile std::uint32_t*>(kScbVtorAddr);
+    if (vtor < kSramBaseAddr || vtor == g_patched_vtor) return;
+    volatile std::uint32_t* const table = reinterpret_cast<volatile std::uint32_t*>(vtor);
+    const std::uint32_t wrap_addr = reinterpret_cast<std::uintptr_t>(&__wrap_SysTick_Handler) | 1u;
+    const std::uint32_t current = table[kSysTickVectorIndex];
+    if (current != wrap_addr) {
+        const std::uint32_t primask = irq_save();
+        malgrind_stm32_next_systick = current;
+        table[kSysTickVectorIndex] = wrap_addr;
+        __asm__ volatile("dsb\nisb" ::: "memory");
+        irq_restore(primask);
+    }
+    g_patched_vtor = vtor;
+#endif
+}
+
+std::size_t heap_stats_cb(void*, malgrind::HeapRegion* out, std::size_t max_n) noexcept {
+#if MALGRIND_STM32_HAS_MALLINFO
+    if (out == nullptr || max_n == 0u) return 0u;
+    const struct mallinfo mi = mallinfo();
+    const std::uint32_t used = mi.uordblks > 0 ? static_cast<std::uint32_t>(mi.uordblks) : 0u;
+    const std::uint32_t free_in_arena = mi.fordblks > 0 ? static_cast<std::uint32_t>(mi.fordblks) : 0u;
+    std::uint32_t total = mi.arena > 0 ? static_cast<std::uint32_t>(mi.arena) : (used + free_in_arena);
+#if defined(__arm__) || defined(__thumb__)
+    if (&_end != nullptr && &_estack != nullptr && &_estack > &_end) {
+        const std::uintptr_t span = static_cast<std::uintptr_t>(&_estack - &_end);
+        if (span > total) total = static_cast<std::uint32_t>(span);
+    }
+#endif
+    const std::uint32_t free_bytes = total > used ? static_cast<std::uint32_t>(total - used) : free_in_arena;
+    out[0] = malgrind::HeapRegion{
+        .region = malgrind::kHeapInternal,
+        .total = total,
+        .free = free_bytes,
+        .min_free = free_bytes,
+        .largest = free_bytes,
+    };
+    return 1u;
+#else
+    (void)out;
+    (void)max_n;
+    return 0u;
+#endif
+}
 
 void write_cb(void*, const std::uint8_t* data, std::size_t len) {
     if (malgrind_stm32_write != nullptr) {
@@ -164,6 +379,11 @@ bool init_agent(std::uint32_t cpu_hz) noexcept {
     cfg.cycle_counter = nullptr;
     cfg.millis = millis_cb;
     cfg.on_state_change = nullptr;
+    cfg.arch = kStm32Arch;
+    cfg.tick_hz = 1000;
+#if MALGRIND_STM32_HAS_MALLINFO
+    cfg.heap_stats = heap_stats_cb;
+#endif
     return malgrind_cortexm_init(cfg);
 }
 
@@ -171,9 +391,18 @@ bool init_agent(std::uint32_t cpu_hz) noexcept {
 
 extern "C" [[gnu::weak]] void malgrind_stm32_write(const std::uint8_t* data, std::size_t len) {
     if (data == nullptr || len == 0u) return;
+    if (in_isr_context()) {
+        // Never block in SysTick ISR: enqueue into the 2 KiB ring and drain what the UART accepts now.
+        tx_ring_drain_nonblocking();
+        tx_ring_push(data, len);
+        tx_ring_drain_nonblocking();
+        return;
+    }
+
+    tx_ring_drain_nonblocking();
 #if defined(ARDUINO) && !defined(NO_SERIAL)
-    if (!Serial) return;
-    Serial.write(data, len);
+    if (!MALGRIND_STM32_ARDUINO_SERIAL) return;
+    MALGRIND_STM32_ARDUINO_SERIAL.write(data, len);
 #elif defined(USE_HAL_DRIVER) && defined(HAL_UART_MODULE_ENABLED)
     UART_HandleTypeDef* const h = malgrind_stm32_uart();
     if (h == nullptr || h->Instance == nullptr || h->gState != HAL_UART_STATE_READY) return;
@@ -195,17 +424,25 @@ extern "C" [[gnu::weak]] void malgrind_stm32_write(const std::uint8_t* data, std
 extern "C" [[gnu::weak]] std::size_t malgrind_stm32_read(std::uint8_t* dst, std::size_t cap) {
     if (dst == nullptr || cap == 0u) return 0u;
 #if defined(ARDUINO) && !defined(NO_SERIAL)
-    if (!Serial) return 0u;
+    if (!MALGRIND_STM32_ARDUINO_SERIAL) return 0u;
     std::size_t n = 0;
-    while (n < cap && Serial.available() > 0) {
-        const int ch = Serial.read();
+    while (n < cap && MALGRIND_STM32_ARDUINO_SERIAL.available() > 0) {
+        const int ch = MALGRIND_STM32_ARDUINO_SERIAL.read();
         if (ch < 0) break;
         dst[n++] = static_cast<std::uint8_t>(ch);
     }
     return n;
 #elif defined(USE_HAL_DRIVER) && defined(HAL_UART_MODULE_ENABLED)
     UART_HandleTypeDef* const h = malgrind_stm32_uart();
-    if (h == nullptr || h->Instance == nullptr || h->RxState != HAL_UART_STATE_READY) return 0u;
+    if (h == nullptr || h->Instance == nullptr || h->gState == HAL_UART_STATE_RESET) return 0u;
+    if (in_isr_context()) {
+        std::size_t n = 0;
+        while (n < cap && __HAL_UART_GET_FLAG(h, UART_FLAG_RXNE)) {
+            dst[n++] = hal_uart_read_byte(h->Instance);
+        }
+        return n;
+    }
+    if (h->RxState != HAL_UART_STATE_READY) return 0u;
     std::size_t n = 0;
     while (n < cap) {
         std::uint8_t b = 0;
@@ -227,9 +464,11 @@ extern "C" void malgrind_stm32_poll() noexcept {
     const std::uint32_t now_ms = g_tick_ms.load(std::memory_order_relaxed);
     g_last_main_poll_ms.store(now_ms, std::memory_order_relaxed);
     g_has_main_poll.store(true, std::memory_order_release);
-    if (g_in_poll.exchange(true, std::memory_order_acq_rel)) return;
+    if (!try_enter_poll()) return;
+    tx_ring_drain_nonblocking();
     malgrind_cortexm_poll();
-    g_in_poll.store(false, std::memory_order_release);
+    tx_ring_drain_nonblocking();
+    exit_poll();
 }
 
 extern "C" [[gnu::used]] void malgrind_stm32_on_systick(const ExceptionFrame* frame) noexcept {
@@ -240,7 +479,7 @@ extern "C" [[gnu::used]] void malgrind_stm32_on_systick(const ExceptionFrame* fr
     (void)malgrind_agent_marker;
 #endif
 
-    const std::uint32_t now_ms = g_tick_ms.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const std::uint32_t now_ms = tick_inc();
     const std::uint32_t cpu_hz = detect_cpu_hz();
 
     if (!g_initialized.load(std::memory_order_acquire)) {
@@ -252,18 +491,20 @@ extern "C" [[gnu::used]] void malgrind_stm32_on_systick(const ExceptionFrame* fr
         return;
     }
 
-    // SystemClock_Config() often runs after HAL_Init() enables SysTick; update cpu_hz once the PLL locks.
-    if (cpu_hz != 0u && cpu_hz != g_init_cpu_hz && now_ms < kBootClockReinitWindowMs &&
-        !g_in_poll.exchange(true, std::memory_order_acq_rel)) {
-        if (init_agent(cpu_hz)) {
-            g_init_cpu_hz = cpu_hz;
-        }
-        g_in_poll.store(false, std::memory_order_release);
+    maybe_patch_ram_vtor();
+
+    // SystemClock_Config() often runs after HAL_Init() enables SysTick; update cpu_hz without clobbering state.
+    if (cpu_hz != 0u && cpu_hz != g_init_cpu_hz && now_ms < kBootClockReinitWindowMs) {
+        malgrind_cortexm_set_cpu_hz(cpu_hz);
+        g_init_cpu_hz = cpu_hz;
     }
 
     malgrind_cortexm_sample_isr(0u, frame);
 
-    // If user code calls malgrind_stm32_poll() from main/idle, keep UART I/O out of SysTick ISR.
+    // Drain any queued TX bytes non-blockingly on every tick.
+    tx_ring_drain_nonblocking();
+
+    // If user code calls malgrind_stm32_poll() from main/idle, keep polling out of SysTick ISR.
     if (g_has_main_poll.load(std::memory_order_acquire)) {
         const std::uint32_t since_main =
             static_cast<std::uint32_t>(now_ms - g_last_main_poll_ms.load(std::memory_order_relaxed));
@@ -274,19 +515,19 @@ extern "C" [[gnu::used]] void malgrind_stm32_on_systick(const ExceptionFrame* fr
 
     const std::uint32_t last_poll = g_last_isr_poll_ms.load(std::memory_order_relaxed);
     if (static_cast<std::uint32_t>(now_ms - last_poll) >= kIsrPollGateMs) {
-        if (!g_in_poll.exchange(true, std::memory_order_acq_rel)) {
+        if (try_enter_poll()) {
             g_last_isr_poll_ms.store(now_ms, std::memory_order_relaxed);
             malgrind_cortexm_poll();
-            g_in_poll.store(false, std::memory_order_release);
+            tx_ring_drain_nonblocking();
+            exit_poll();
         }
     }
 }
 
 #if defined(__arm__) || defined(__thumb__)
-extern "C" void __real_SysTick_Handler() noexcept;
-
 // Thumb-1-compatible trampoline extracting MSP/PSP ExceptionFrame before any prologue modifies SP/LR,
-// invoking malgrind_stm32_on_systick, then tail-chaining __real_SysTick_Handler with original EXC_RETURN.
+// invoking malgrind_stm32_on_systick, then tail-chaining malgrind_stm32_next_systick (if RAM VTOR was
+// patched) or __real_SysTick_Handler with original EXC_RETURN.
 extern "C" [[gnu::naked, gnu::used]] void __wrap_SysTick_Handler() noexcept {
     __asm__ volatile(
         ".syntax unified\n"
@@ -304,9 +545,16 @@ extern "C" [[gnu::naked, gnu::used]] void __wrap_SysTick_Handler() noexcept {
         "pop {r0, r1}\n"
         "mov lr, r1\n"
         "ldr r0, 3f\n"
+        "ldr r0, [r0]\n"
+        "cmp r0, #0\n"
+        "bne 4f\n"
+        "ldr r0, 5f\n"
+        "4:\n"
         "bx r0\n"
         ".balign 4\n"
         "3:\n"
+        ".word malgrind_stm32_next_systick\n"
+        "5:\n"
         ".word __real_SysTick_Handler\n");
 }
 #endif

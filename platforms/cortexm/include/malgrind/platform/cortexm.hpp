@@ -12,6 +12,8 @@
 //   ExceptionFrame on MSP or PSP, providing deterministic O(1) depth-2 attribution (leaf +
 //   immediate caller, filtering out ARM EXC_RETURN 0xFxxxxxxx sentinels).
 
+#include "malgrind/profiler.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -40,6 +42,11 @@ struct CortexMConfig {
     std::uint32_t (*cycle_counter)(void* ctx) = nullptr;
     std::uint32_t (*millis)(void* ctx) = nullptr;
     void (*on_state_change)(void* ctx, bool sampling, std::uint16_t rate_hz) = nullptr;
+    malgrind::Arch arch = malgrind::Arch::ArmV7M;
+    std::uint16_t tick_hz = 1000;
+    std::size_t (*heap_stats)(void* ctx, malgrind::HeapRegion* out, std::size_t max_n) = nullptr;
+    void (*settle)(void* ctx) = nullptr;
+    void (*on_scan)(void* ctx) = nullptr;
 };
 
 } // namespace malgrind::platform
@@ -52,11 +59,15 @@ extern "C" {
 // Initializes (or re-initializes) the Cortex-M profiler agent. Returns false if config is invalid.
 bool malgrind_cortexm_init(const malgrind::platform::CortexMConfig& cfg) noexcept;
 
+// Updates the reported CPU clock frequency (e.g. after boot PLL lock) without resetting sampling state,
+// requested rate, active analyses, or buffered samples.
+void malgrind_cortexm_set_cpu_hz(std::uint32_t cpu_hz) noexcept;
+
 // Records one depth-2 sample from the hardware exception frame on `core_id`.
 // Safe no-op if uninitialized, sleeping/paused, or `frame == nullptr`.
 void malgrind_cortexm_sample_isr(std::uint8_t core_id, const malgrind::platform::ExceptionFrame* frame) noexcept;
 
-// Cooperative poll: reads RX commands, emits sleeping HELLO beacons (1000 ms),
+// Cooperative poll: reads RX commands, emits HELLO beacons, periodic heap stats,
 // and flushes buffered sample frames (250 ms).
 void malgrind_cortexm_poll() noexcept;
 
@@ -67,6 +78,7 @@ namespace malgrind::platform {
 using ::malgrind_cortexm_init;
 using ::malgrind_cortexm_poll;
 using ::malgrind_cortexm_sample_isr;
+using ::malgrind_cortexm_set_cpu_hz;
 
 } // namespace malgrind::platform
 

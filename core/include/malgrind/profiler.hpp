@@ -54,10 +54,28 @@
 
 namespace malgrind {
 
-inline constexpr unsigned kMaxCores = 2;
-inline constexpr unsigned kMaxDepth = 16;
-inline constexpr unsigned kTableSize = 128; // power of two
-inline constexpr unsigned kMaxProbe = 16;   // bounds the time spent inside the ISR
+// RAM budget knobs. Small parts (e.g. 20 KiB SRAM Cortex-M3, 2-core Cortex-M0+) build the agent with
+// -DMALGRIND_MAX_CORES=1 -DMALGRIND_TABLE_SIZE=64 -DMALGRIND_MAX_DEPTH=2 to shrink the double-buffered
+// stack tables. The wire format does not depend on these values.
+#ifndef MALGRIND_MAX_CORES
+#define MALGRIND_MAX_CORES 2
+#endif
+#ifndef MALGRIND_TABLE_SIZE
+#define MALGRIND_TABLE_SIZE 128
+#endif
+#ifndef MALGRIND_MAX_DEPTH
+#define MALGRIND_MAX_DEPTH 16
+#endif
+
+inline constexpr unsigned kMaxCores = MALGRIND_MAX_CORES;
+inline constexpr unsigned kMaxDepth = MALGRIND_MAX_DEPTH;
+inline constexpr unsigned kTableSize = MALGRIND_TABLE_SIZE; // power of two
+inline constexpr unsigned kMaxProbe = kTableSize < 16u ? kTableSize : 16u; // bounds the time spent inside the ISR
+
+static_assert(kMaxCores >= 1u && kMaxCores <= 255u, "MALGRIND_MAX_CORES must be in 1..255");
+static_assert(kMaxDepth >= 2u && kMaxDepth <= 255u, "MALGRIND_MAX_DEPTH must be in 2..255");
+static_assert(kTableSize >= 1u && (kTableSize & (kTableSize - 1u)) == 0u,
+              "MALGRIND_TABLE_SIZE must be a power of two");
 inline constexpr std::size_t kTaskNameLen = 16;
 
 inline constexpr std::uint8_t kWireVersion = 2;
@@ -235,6 +253,7 @@ public:
     Profiler(TargetInfo info, std::uint16_t rate_hz) noexcept : info_(info), rate_hz_(rate_hz) {}
 
     [[nodiscard]] const TargetInfo& info() const noexcept { return info_; }
+    void set_cpu_hz(std::uint32_t cpu_hz) noexcept { info_.cpu_hz = cpu_hz; }
     void set_rate(std::uint16_t rate_hz) noexcept { rate_hz_.store(rate_hz, std::memory_order_relaxed); }
     [[nodiscard]] std::uint16_t rate_hz() const noexcept { return rate_hz_.load(std::memory_order_relaxed); }
 

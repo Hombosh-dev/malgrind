@@ -512,7 +512,9 @@ public:
     [[nodiscard]] FamilyCaps caps() const override {
         return {.agent = true, .backup = true, .identify = true, .identify_resets_board = false, .memcheck = false};
     }
-    [[nodiscard]] bool handles_arch(Arch arch) const override { return arch == Arch::ArmV7M; }
+    [[nodiscard]] bool handles_arch(Arch arch) const override {
+        return arch == Arch::ArmV7M || arch == Arch::ArmV6M;
+    }
 
     [[nodiscard]] std::string project_problem(const ProjectInfo& project, const std::string& env) const override {
         if (const auto platform = project.platforms.find(env);
@@ -576,15 +578,16 @@ public:
                 }
 
                 std::optional<std::uint32_t> idcode;
-                for (const std::string_view cmd : {"mdw 0x40000000", "dap info", "mdw 0xE000ED00"}) {
+                for (const std::string_view cmd :
+                     {"capture { mdw 0x40000000 }", "capture { dap info }", "capture { mdw 0xE000ED00 }"}) {
                     const std::string reply = ocd.call(cmd, 2000);
                     if (!is_openocd_error_reply(reply)) {
                         if ((idcode = parse_idcode_reply(reply))) break;
                     }
                 }
 
-                const std::string probe_reply = ocd.call("flash probe 0", 5000);
-                const std::string banks_reply = ocd.call("flash banks", 2000);
+                const std::string probe_reply = ocd.call("capture { flash probe 0 }", 5000);
+                const std::string banks_reply = ocd.call("capture { flash banks }", 2000);
                 std::optional<std::uint32_t> flash_bytes = parse_rp2040_flash_size_bytes(probe_reply);
                 if (!flash_bytes && !is_openocd_error_reply(banks_reply)) {
                     flash_bytes = parse_rp2040_flash_size_bytes(banks_reply);
@@ -638,7 +641,7 @@ public:
                 const std::uint32_t end_addr = kRp2040FlashBase + board.flash_bytes;
                 return run_picotool(picotool_exe,
                                     {"save", "-r", std::format("0x{:08x}", kRp2040FlashBase),
-                                     std::format("0x{:08x}", end_addr), os::to_utf8(out)},
+                                     std::format("0x{:08x}", end_addr), "-t", "bin", os::to_utf8(out)},
                                     on_line);
             });
     }
@@ -664,7 +667,14 @@ public:
                 }
             },
             [&](const fs::path& picotool_exe) {
-                return run_picotool(picotool_exe, {"load", "-v", "-x", os::to_utf8(image)}, on_line);
+                const std::string addr = std::format("0x{:08x}", kRp2040FlashBase);
+                const std::string img = os::to_utf8(image);
+                auto res = run_picotool(picotool_exe, {"load", "-v", "-x", "-t", "bin", "-o", addr, img}, on_line);
+                if (res.exit_code != 0) {
+                    res =
+                        run_picotool(picotool_exe, {"load", "-v", "-x", "-f", "-t", "bin", "-o", addr, img}, on_line);
+                }
+                return res;
             });
     }
 
@@ -686,7 +696,7 @@ public:
     }
 
     [[nodiscard]] std::vector<std::string> addr2line_names(Arch arch) const override {
-        if (arch == Arch::ArmV7M) return {"arm-none-eabi-addr2line"};
+        if (arch == Arch::ArmV7M || arch == Arch::ArmV6M) return {"arm-none-eabi-addr2line"};
         return {};
     }
 
@@ -767,7 +777,7 @@ public:
 
     [[nodiscard]] std::optional<Arch> probe_target_arch(std::string_view target_cfg) const override {
         if (lower_ascii(target_cfg).find("rp2040") != std::string::npos) {
-            return Arch::ArmV7M;
+            return Arch::ArmV6M;
         }
         return std::nullopt;
     }
