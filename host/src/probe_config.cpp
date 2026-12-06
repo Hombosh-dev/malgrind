@@ -65,19 +65,33 @@ struct GenericInterface {
     std::vector<std::string> args;
 };
 
-std::optional<GenericInterface> resolve_generic_interface(std::string_view vid, std::string_view pid,
+bool family_uses_arm_swd(const Family* family) {
+    return family != nullptr && (family->handles_arch(Arch::ArmV7M) || family->handles_arch(Arch::ArmV6M));
+}
+
+std::optional<GenericInterface> resolve_generic_interface(std::string_view vid, std::string_view pid, bool arm_swd,
                                                           std::string& error) {
     if (vid == "0483" && is_stlink_pid(pid)) {
         return GenericInterface{"ST-Link", {"-f", "interface/stlink.cfg"}};
     }
     if (vid == "0d28" && pid == "0204") {
-        return GenericInterface{"CMSIS-DAP (DAPLink)", {"-f", "interface/cmsis-dap.cfg"}};
+        std::vector<std::string> args{"-f", "interface/cmsis-dap.cfg"};
+        if (arm_swd) {
+            args.emplace_back("-c");
+            args.emplace_back("transport select swd");
+        }
+        return GenericInterface{"CMSIS-DAP (DAPLink)", std::move(args)};
     }
     if (vid == "2e8a" && pid == "000c") {
         return GenericInterface{"Raspberry Pi Debug Probe", {"-f", "interface/cmsis-dap.cfg", "-c", "adapter speed 5000"}};
     }
     if (vid == "1366") {
-        return GenericInterface{"SEGGER J-Link", {"-f", "interface/jlink.cfg"}};
+        std::vector<std::string> args{"-f", "interface/jlink.cfg"};
+        if (arm_swd) {
+            args.emplace_back("-c");
+            args.emplace_back("transport select swd");
+        }
+        return GenericInterface{"SEGGER J-Link", std::move(args)};
     }
     if (vid == "15ba") {
         return GenericInterface{"Olimex debugger", {"-f", "interface/ftdi/olimex-arm-usb-ocd-h.cfg"}};
@@ -172,7 +186,7 @@ ProbeConfigResult resolve_probe_config(const ProbeConfigRequest& req) {
 
     if (cfg.openocd_args.empty()) {
         std::string iface_error;
-        auto generic = resolve_generic_interface(vid, pid, iface_error);
+        auto generic = resolve_generic_interface(vid, pid, family_uses_arm_swd(family), iface_error);
         if (!generic) {
             return {std::nullopt, std::move(iface_error)};
         }

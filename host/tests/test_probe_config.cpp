@@ -149,12 +149,35 @@ void generic_probe_table_cases() {
                                             }));
     }
 
-    // SEGGER J-Link (any PID)
+    // SEGGER J-Link (any PID) with STM32/RP2040 includes -c "transport select swd"
     {
         const auto res = resolve_probe_config(make_probe("1366", "1051"), nullptr, nullptr, {}, "target/stm32h7x.cfg");
         assert(res.config.has_value());
         assert(res.config->interface_desc == "SEGGER J-Link");
-        assert((res.config->openocd_args == std::vector<std::string>{"-f", "interface/jlink.cfg", "-f", "target/stm32h7x.cfg"}));
+        assert((res.config->openocd_args == std::vector<std::string>{"-f", "interface/jlink.cfg", "-c",
+                                                                     "transport select swd", "-f", "target/stm32h7x.cfg"}));
+    }
+
+    // SEGGER J-Link and CMSIS-DAP 0d28:0204 with RP2040/STM32 include -c "transport select swd"
+    {
+        const auto res = resolve_probe_config(make_probe("1366", "0105"), nullptr, nullptr, {}, "target/rp2040.cfg");
+        assert(res.config.has_value());
+        assert(res.config->target_arch == malgrind::Arch::ArmV6M);
+        assert((res.config->openocd_args == std::vector<std::string>{"-f", "interface/jlink.cfg", "-c",
+                                                                     "transport select swd", "-f", "target/rp2040.cfg"}));
+    }
+    {
+        const auto res = resolve_probe_config(make_probe("0d28", "0204"), nullptr, nullptr, {}, "target/stm32f4x.cfg");
+        assert(res.config.has_value());
+        assert((res.config->openocd_args == std::vector<std::string>{"-f", "interface/cmsis-dap.cfg", "-c",
+                                                                     "transport select swd", "-f", "target/stm32f4x.cfg"}));
+    }
+    {
+        const auto res = resolve_probe_config(make_probe("0d28", "0204"), nullptr, nullptr, {}, "target/rp2040.cfg");
+        assert(res.config.has_value());
+        assert(res.config->target_arch == malgrind::Arch::ArmV6M);
+        assert((res.config->openocd_args == std::vector<std::string>{"-f", "interface/cmsis-dap.cfg", "-c",
+                                                                     "transport select swd", "-f", "target/rp2040.cfg"}));
     }
 
     // Olimex debugger (any PID)
@@ -315,7 +338,7 @@ void family_and_project_resolution_cases() {
     assert(res.config.has_value());
     assert(res.config->target_cfg == "target/stm32f0x.cfg");
     assert(res.config->sample_mode == ProbeSampleMode::HaltResume);
-    assert(res.config->target_arch == malgrind::Arch::ArmV7M);
+    assert(res.config->target_arch == malgrind::Arch::ArmV6M);
 
     // 9. Raspberry Pi Debug Probe (2e8a:000c) stays family-neutral without project/override,
     //    resolves Rp2040Family for RP2040 projects/overrides, and still resolves Stm32Family for STM32 projects.
@@ -342,7 +365,7 @@ void family_and_project_resolution_cases() {
     assert(res.config->package == "tool-openocd");
     assert(res.config->target_cfg == "target/rp2040.cfg");
     assert(res.config->sample_mode == ProbeSampleMode::HaltResume);
-    assert(res.config->target_arch == malgrind::Arch::ArmV7M);
+    assert(res.config->target_arch == malgrind::Arch::ArmV6M);
     assert((res.config->openocd_args == std::vector<std::string>{
                                             "-f",
                                             "interface/cmsis-dap.cfg",
@@ -358,7 +381,7 @@ void family_and_project_resolution_cases() {
     res = resolve_probe_config(rpi_probe, nullptr, nullptr, {}, "target/rp2040.cfg");
     assert(res.config.has_value());
     assert(res.config->sample_mode == ProbeSampleMode::HaltResume);
-    assert(res.config->target_arch == malgrind::Arch::ArmV7M);
+    assert(res.config->target_arch == malgrind::Arch::ArmV6M);
 
     fs::remove_all(root);
 }

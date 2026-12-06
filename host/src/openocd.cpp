@@ -135,10 +135,7 @@ std::optional<OpenOcdInstall> find_in_pio_packages(const fs::path& home, std::st
         for (const auto& entry : fs::directory_iterator(packages_dir, ec)) {
             if (!entry.is_directory(ec)) continue;
             const std::string name = os::to_utf8(entry.path().filename());
-            const bool match = effective_pkg == "tool-openocd"
-                                   ? (name.starts_with("tool-openocd") && name != effective_pkg)
-                                   : name.starts_with(versioned_prefix);
-            if (match) matches.push_back(entry.path());
+            if (name.starts_with(versioned_prefix)) matches.push_back(entry.path());
         }
         std::ranges::sort(matches);
         for (const auto& pkg : matches) {
@@ -226,18 +223,21 @@ struct OpenOcd::Impl {
     }
 
     void close_gracefully() noexcept {
+        bool sent_shutdown = false;
         try {
             if (stream.valid()) {
-                (void)stream.write_all(TclRpcCodec::request("shutdown"));
+                sent_shutdown = stream.write_all(TclRpcCodec::request("shutdown"));
             }
         } catch (...) {
         }
         if (child.valid()) {
-            if (!child.wait_for(kShutdownWaitMs)) {
+            const int wait_ms = sent_shutdown ? kShutdownWaitMs : 50;
+            if (!child.wait_for(wait_ms)) {
                 child.kill();
             }
         }
         stream = os::TcpStream{};
+        codec.clear();
     }
 };
 
@@ -348,12 +348,14 @@ std::string OpenOcd::call(std::string_view tcl, int timeout_ms) {
     if (impl_->child.valid() && !impl_->child.running()) {
         const int exit_code = impl_->child.wait();
         impl_->stream = os::TcpStream{};
+        impl_->codec.clear();
         throw std::runtime_error(
             format_with_logs(std::format("OpenOCD is not running (exit code {})", exit_code), impl_->recent_lines()));
     }
 
     if (!impl_->stream.write_all(TclRpcCodec::request(tcl))) {
         impl_->stream = os::TcpStream{};
+        impl_->codec.clear();
         if (impl_->child.valid()) {
             if (const auto exit_code = impl_->child.wait_for(200)) {
                 throw std::runtime_error(
@@ -372,6 +374,8 @@ std::string OpenOcd::call(std::string_view tcl, int timeout_ms) {
         if (timeout_ms > 0) {
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
             if (left <= 0) {
+                impl_->stream = os::TcpStream{};
+                impl_->codec.clear();
                 throw std::runtime_error(std::format("OpenOCD TCL command timed out after {} ms", timeout_ms));
             }
             remaining = static_cast<int>(left);
@@ -380,6 +384,7 @@ std::string OpenOcd::call(std::string_view tcl, int timeout_ms) {
         const auto n = impl_->stream.read(buf, remaining);
         if (!n) {
             impl_->stream = os::TcpStream{};
+            impl_->codec.clear();
             if (impl_->child.valid()) {
                 if (const auto exit_code = impl_->child.wait_for(200)) {
                     throw std::runtime_error(
@@ -390,6 +395,8 @@ std::string OpenOcd::call(std::string_view tcl, int timeout_ms) {
             throw std::runtime_error(format_with_logs("OpenOCD TCL connection closed", impl_->recent_lines()));
         }
         if (*n == 0) {
+            impl_->stream = os::TcpStream{};
+            impl_->codec.clear();
             throw std::runtime_error(std::format("OpenOCD TCL command timed out after {} ms", timeout_ms));
         }
         if (auto reply = impl_->codec.feed(std::string_view(buf.data(), *n))) {
