@@ -42,21 +42,6 @@ bool is_unconfigured_macos_python_shim(const fs::path& candidate) {
     return false;
 }
 
-std::vector<fs::path> macos_extra_bin_dirs() {
-    std::vector<fs::path> dirs = {"/opt/homebrew/bin", "/usr/local/bin"};
-    std::error_code ec;
-    const fs::path py_versions("/Library/Frameworks/Python.framework/Versions");
-    if (fs::is_directory(py_versions, ec)) {
-        std::vector<fs::path> fw_dirs;
-        for (const auto& entry : fs::directory_iterator(py_versions, ec)) {
-            if (entry.is_directory(ec)) fw_dirs.push_back(entry.path() / "bin");
-        }
-        std::ranges::sort(fw_dirs, std::greater<>{});
-        dirs.insert(dirs.end(), fw_dirs.begin(), fw_dirs.end());
-    }
-    return dirs;
-}
-
 std::vector<fs::path> windows_extra_python_dirs() {
     std::vector<fs::path> dirs;
     if (const auto local_app_data = get_env("LOCALAPPDATA"); local_app_data && !local_app_data->empty()) {
@@ -80,6 +65,22 @@ std::vector<fs::path> windows_extra_python_dirs() {
 }
 
 } // namespace
+
+std::vector<fs::path> macos_extra_bin_dirs() {
+    if (const auto only = get_env("MALGRIND_EXTRA_BIN_DIRS")) return split_path_list(*only); // tests isolate from the runner's Homebrew
+    std::vector<fs::path> dirs = {"/opt/homebrew/bin", "/usr/local/bin"};
+    std::error_code ec;
+    const fs::path py_versions("/Library/Frameworks/Python.framework/Versions");
+    if (fs::is_directory(py_versions, ec)) {
+        std::vector<fs::path> fw_dirs;
+        for (const auto& entry : fs::directory_iterator(py_versions, ec)) {
+            if (entry.is_directory(ec)) fw_dirs.push_back(entry.path() / "bin");
+        }
+        std::ranges::sort(fw_dirs, std::greater<>{});
+        dirs.insert(dirs.end(), fw_dirs.begin(), fw_dirs.end());
+    }
+    return dirs;
+}
 
 std::vector<fs::path> platformio_core_dirs(const fs::path& home) {
     std::vector<fs::path> dirs;

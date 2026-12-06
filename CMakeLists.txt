@@ -7,6 +7,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 enable_testing()
 
+if(MSVC)
+    # Static MSVC runtime (/MT, /MTd in Debug) for every target, tests included: the packaged Windows sidecar then
+    # runs on a clean Windows 10/11 without the VC++ Redistributable, and no library/test pair can mix /MT with /MD.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
 endif()

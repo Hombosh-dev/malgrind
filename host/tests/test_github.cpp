@@ -52,6 +52,7 @@ void refuses_everything_else() {
 struct FakeGit {
     fs::path root = fs::canonical(fs::temp_directory_path()) / "malgrind_github";
     ScopedEnv save_path{"PATH"};
+    ScopedEnv save_extra{"MALGRIND_EXTRA_BIN_DIRS"};
     ScopedEnv save_log{"FAKE_LOG"};
     ScopedEnv save_git{"FAKE_GIT", std::nullopt};
     FakeGit() {
@@ -60,6 +61,7 @@ struct FakeGit {
         fs::copy_file(MALGRIND_FAKE_TOOL, root / "bin" / os::exe_name("git"), fs::copy_options::overwrite_existing);
         os::set_env("PATH", path_with(root / "bin")); // the fake git first
         os::set_env("FAKE_LOG", os::to_utf8(root / "log"));
+        os::set_env("MALGRIND_EXTRA_BIN_DIRS", os::to_utf8(root / "nonexistent")); // not the runner's Homebrew git
     }
     ~FakeGit() { fs::remove_all(root); }
 };

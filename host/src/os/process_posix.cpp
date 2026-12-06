@@ -2,6 +2,7 @@
 
 #include "os/paths.hpp"
 #include "os/process_internal.hpp"
+#include "os/tools.hpp"
 
 #include <algorithm>
 #include <array>
@@ -317,20 +318,8 @@ std::optional<fs::path> find_in_path(const std::string& name) {
     }
     if constexpr (kind() == Kind::MacOS) {
         // GUI-launched macOS apps inherit a minimal PATH without Homebrew or python.org framework bins.
-        for (const fs::path& dir : {fs::path("/opt/homebrew/bin"), fs::path("/usr/local/bin")}) {
+        for (const auto& dir : macos_extra_bin_dirs()) {
             if (auto found = check_dir(dir)) return found;
-        }
-        std::error_code ec;
-        const fs::path py_versions("/Library/Frameworks/Python.framework/Versions");
-        if (fs::is_directory(py_versions, ec)) {
-            std::vector<fs::path> dirs;
-            for (const auto& entry : fs::directory_iterator(py_versions, ec)) {
-                if (entry.is_directory(ec)) dirs.push_back(entry.path() / "bin");
-            }
-            std::ranges::sort(dirs, std::greater<>{});
-            for (const auto& dir : dirs) {
-                if (auto found = check_dir(dir)) return found;
-            }
         }
     }
     return std::nullopt;

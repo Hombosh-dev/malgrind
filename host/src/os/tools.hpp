@@ -21,6 +21,10 @@ namespace malgrind::host::os {
 [[nodiscard]] std::filesystem::path venv_bin(const std::filesystem::path& venv);
 [[nodiscard]] std::filesystem::path venv_bin_for(Kind os_kind, const std::filesystem::path& venv);
 
+// Where GUI-launched macOS apps must also look for tools (Homebrew, python.org frameworks): their PATH is minimal.
+// $MALGRIND_EXTRA_BIN_DIRS (a PATH-style list) replaces the built-in list.
+[[nodiscard]] std::vector<std::filesystem::path> macos_extra_bin_dirs();
+
 // Command prefix that runs Python 3:
 //   POSIX:   {"<path-to-python3>"} or {"<path-to-python>"}
 //   Windows: {"<path-to-python3.exe|python.exe>"} skipping WindowsApps Store stubs, else {"<path-to-py.exe>", "-3"}

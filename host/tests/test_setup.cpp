@@ -29,6 +29,7 @@ fs::path fresh_dir(const char* name) {
 
 struct Fake {
     ScopedEnv save_path{"PATH"};
+    ScopedEnv save_extra{"MALGRIND_EXTRA_BIN_DIRS"};
     ScopedEnv save_core{"PLATFORMIO_CORE_DIR", std::nullopt};
     ScopedEnv save_drive{"SystemDrive", std::nullopt};
     ScopedEnv save_log{"FAKE_LOG"};
@@ -43,6 +44,7 @@ struct Fake {
         // "-m venv DIR" creates venv_bin/python; "-m pip install ..." creates venv_bin/pio next to it.
         fs::copy_file(MALGRIND_FAKE_TOOL, python, fs::copy_options::overwrite_existing);
         os::set_env("PATH", os::to_utf8(bin));
+        os::set_env("MALGRIND_EXTRA_BIN_DIRS", os::to_utf8(root / "nonexistent")); // not the runner's Homebrew python
         os::set_env("FAKE_LOG", os::to_utf8(root / "log"));
     }
     ~Fake() { fs::remove_all(root); }

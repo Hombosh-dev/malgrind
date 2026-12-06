@@ -610,6 +610,8 @@ void install_pio_refuses_what_it_cannot_do() {
     assert(again["ok"] == false && contains(again["error"], "already installed"));
     fs::remove(os::venv_bin(h.root / "home/.platformio/penv") / os::exe_name("pio"));
     os::set_env("PATH", os::to_utf8(h.root / "nonexistent")); // and no Python to install it with
+    ScopedEnv no_extra{"MALGRIND_EXTRA_BIN_DIRS"};
+    os::set_env("MALGRIND_EXTRA_BIN_DIRS", os::to_utf8(h.root / "nonexistent"));
     const auto nopython = h.call({{"cmd", "install_pio"}});
     assert(nopython["ok"] == false && contains(nopython["error"], "Python 3 was not found"));
 }
