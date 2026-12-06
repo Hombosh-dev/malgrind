@@ -15,6 +15,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#include "soc/soc_caps.h"
+
+#if defined(CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG) && CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#endif
 
 #if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
 #include "malgrind/events.hpp"
@@ -39,7 +45,6 @@ namespace {
 using namespace malgrind;
 
 constexpr const char* kTag = "malgrind";
-constexpr uart_port_t kUart = UART_NUM_0;
 constexpr std::uint32_t kFlushMs = 250;
 constexpr std::uint32_t kStatsMs = 1000;
 constexpr std::uint32_t kHelloMs = 1000;
@@ -57,6 +62,139 @@ constexpr std::uint32_t kSupportedCaps = kCapSamples | kCapHeap | kCapTasks;
 #endif
 constexpr std::size_t kMaxRawTasks = 64;
 constexpr std::size_t kMaxEncodedTasks = 32;
+
+// ---- Telemetry transport -------------------------------------------------------------------------
+// Frames, HELLO beacons and commands travel over one byte stream picked at build time (Kconfig choice
+// MALGRIND_TRANSPORT): a UART (number, baud and pins configurable) or the built-in USB-Serial-JTAG.
+#if defined(CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG) && CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG
+#if !defined(SOC_USB_SERIAL_JTAG_SUPPORTED) || !SOC_USB_SERIAL_JTAG_SUPPORTED
+#error "CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG: this chip has no USB-Serial-JTAG peripheral"
+#endif
+
+constexpr TickType_t kUsjWriteTimeout = pdMS_TO_TICKS(20) > 0 ? pdMS_TO_TICKS(20) : 1;
+
+bool transport_init() {
+    if (!usb_serial_jtag_is_driver_installed()) {
+        usb_serial_jtag_driver_config_t cfg{};
+        cfg.tx_buffer_size = 4096;
+        cfg.rx_buffer_size = 256;
+        if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) {
+            ESP_LOGE(kTag, "USB-Serial-JTAG driver install failed");
+            return false;
+        }
+    }
+#if defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG) && CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    // Console + frames share the port through the interrupt-driven driver; plain stdout would busy-wait.
+    usb_serial_jtag_vfs_use_driver();
+#endif
+    return true;
+}
+
+// Never blocks for long: with no host reading, the frame is dropped instead of stalling the agent.
+void transport_write(const std::uint8_t* src, std::size_t n) {
+    if (!usb_serial_jtag_is_connected()) return;
+    while (n > 0) {
+        const int w = usb_serial_jtag_write_bytes(src, n, kUsjWriteTimeout);
+        if (w <= 0) return; // abort the rest of this frame; the host resynchronises on the next magic
+        const std::size_t sent = static_cast<std::size_t>(w) < n ? static_cast<std::size_t>(w) : n;
+        src += sent;
+        n -= sent;
+    }
+}
+
+int transport_read(std::uint8_t* dst, std::size_t cap) {
+    const int n = usb_serial_jtag_read_bytes(dst, static_cast<std::uint32_t>(cap), 0);
+    return n > 0 ? n : 0;
+}
+
+#else // UART transport (default)
+
+#ifndef CONFIG_MALGRIND_UART_NUM
+#define CONFIG_MALGRIND_UART_NUM 0
+#endif
+#ifndef CONFIG_MALGRIND_UART_BAUD
+#define CONFIG_MALGRIND_UART_BAUD 921600
+#endif
+#ifndef CONFIG_MALGRIND_UART_TX_GPIO
+#define CONFIG_MALGRIND_UART_TX_GPIO -1
+#endif
+#ifndef CONFIG_MALGRIND_UART_RX_GPIO
+#define CONFIG_MALGRIND_UART_RX_GPIO -1
+#endif
+
+constexpr int kUartNum = CONFIG_MALGRIND_UART_NUM;
+constexpr int kBaud = CONFIG_MALGRIND_UART_BAUD;
+constexpr int kTxGpio = CONFIG_MALGRIND_UART_TX_GPIO;
+constexpr int kRxGpio = CONFIG_MALGRIND_UART_RX_GPIO;
+static_assert(kUartNum >= 0 && kUartNum < SOC_UART_HP_NUM, "CONFIG_MALGRIND_UART_NUM: this chip has no such UART");
+static_assert(kBaud > 0, "CONFIG_MALGRIND_UART_BAUD must be positive");
+constexpr uart_port_t kTransportUart = static_cast<uart_port_t>(kUartNum);
+
+#if defined(CONFIG_ESP_CONSOLE_UART) && CONFIG_ESP_CONSOLE_UART && defined(CONFIG_ESP_CONSOLE_UART_NUM)
+constexpr bool kSharesConsole = CONFIG_ESP_CONSOLE_UART_NUM == kUartNum;
+#else
+constexpr bool kSharesConsole = false;
+#endif
+
+#if defined(CONFIG_ESP_CONSOLE_UART_BAUDRATE)
+constexpr int kConsoleBaud = CONFIG_ESP_CONSOLE_UART_BAUDRATE;
+#else
+constexpr int kConsoleBaud = 0;
+#endif
+
+int pin_or_keep(int gpio) noexcept { return gpio >= 0 ? gpio : UART_PIN_NO_CHANGE; }
+
+bool transport_init() {
+    if (!kSharesConsole) {
+        uart_config_t cfg{};
+        cfg.baud_rate = kBaud;
+        cfg.data_bits = UART_DATA_8_BITS;
+        cfg.parity = UART_PARITY_DISABLE;
+        cfg.stop_bits = UART_STOP_BITS_1;
+        cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+        cfg.source_clk = UART_SCLK_DEFAULT;
+        if (uart_param_config(kTransportUart, &cfg) != ESP_OK) {
+            ESP_LOGE(kTag, "UART%d configuration failed", kUartNum);
+            return false;
+        }
+        if (uart_set_pin(kTransportUart, pin_or_keep(kTxGpio), pin_or_keep(kRxGpio), UART_PIN_NO_CHANGE,
+                         UART_PIN_NO_CHANGE) != ESP_OK) {
+            ESP_LOGE(kTag, "UART%d pin setup failed (tx %d, rx %d)", kUartNum, kTxGpio, kRxGpio);
+            return false;
+        }
+    } else {
+        // The console already configured this port; only change what the run settings override.
+        if (kBaud != kConsoleBaud && uart_set_baudrate(kTransportUart, static_cast<std::uint32_t>(kBaud)) != ESP_OK) {
+            ESP_LOGE(kTag, "UART%d baud change to %d failed", kUartNum, kBaud);
+            return false;
+        }
+        if ((kTxGpio >= 0 || kRxGpio >= 0) &&
+            uart_set_pin(kTransportUart, pin_or_keep(kTxGpio), pin_or_keep(kRxGpio), UART_PIN_NO_CHANGE,
+                         UART_PIN_NO_CHANGE) != ESP_OK) {
+            ESP_LOGE(kTag, "UART%d pin setup failed (tx %d, rx %d)", kUartNum, kTxGpio, kRxGpio);
+            return false;
+        }
+    }
+    if (!uart_is_driver_installed(kTransportUart) &&
+        uart_driver_install(kTransportUart, 256, 4096, 0, nullptr, 0) != ESP_OK) {
+        ESP_LOGE(kTag, "UART%d driver install failed", kUartNum);
+        return false;
+    }
+    // Console + frames share the port through the interrupt-driven driver; plain stdout would busy-wait.
+    if (kSharesConsole) uart_vfs_dev_use_driver(kTransportUart);
+    return true;
+}
+
+void transport_write(const std::uint8_t* src, std::size_t n) {
+    uart_write_bytes(kTransportUart, src, n); // blocks only if the TX ring buffer is full
+}
+
+int transport_read(std::uint8_t* dst, std::size_t cap) {
+    const int n = uart_read_bytes(kTransportUart, dst, static_cast<std::uint32_t>(cap), 0);
+    return n > 0 ? n : 0;
+}
+
+#endif
 
 #ifdef __riscv
 constexpr Arch kArch = Arch::RiscV32;
@@ -184,7 +322,7 @@ void on_alloc_failed(size_t size, uint32_t /*caps*/, const char* function_name) 
 
 void send_error_frame(std::uint8_t* buf, std::size_t cap, const ErrorEvent& ev) {
     const std::size_t n = encode_error(buf, cap, ev);
-    if (n > 0) uart_write_bytes(kUart, buf, n);
+    if (n > 0) transport_write(buf, n);
 }
 
 void flush_memcheck(std::uint16_t& alloc_seq, std::uint16_t& error_seq, std::uint32_t t_ms,
@@ -206,7 +344,7 @@ void flush_memcheck(std::uint16_t& alloc_seq, std::uint16_t& error_seq, std::uin
         if (analyses & kCapAllocs) {
             const std::size_t n_bytes =
                 encode_allocs(tx_buf, sizeof(tx_buf), alloc_seq++, alloc_batch, n_allocs);
-            if (n_bytes > 0) uart_write_bytes(kUart, tx_buf, n_bytes);
+            if (n_bytes > 0) transport_write(tx_buf, n_bytes);
         }
         if (n_allocs < 32) break;
     }
@@ -411,7 +549,7 @@ void run_leak_scan(std::uint16_t seq, std::uint32_t t_ms) {
         sent += n;
         const LeakPart header{seq, t_ms, sent >= lost, static_cast<std::uint32_t>(fill.n), reachable_bytes, lost};
         const std::size_t bytes = encode_leaks(tx, kScanTxBytes, header, part, n);
-        if (bytes > 0) uart_write_bytes(kUart, tx, bytes);
+        if (bytes > 0) transport_write(tx, bytes);
     } while (sent < lost);
 
     heap_caps_free(mem);
@@ -486,7 +624,7 @@ void send_hello(std::uint16_t seq, bool sampling, std::uint32_t analyses) {
         .analyses = analyses,
     };
     const std::size_t n = encode_hello(buf, sizeof(buf), hello);
-    if (n > 0) uart_write_bytes(kUart, buf, n);
+    if (n > 0) transport_write(buf, n);
 }
 
 // Called from flusher_task only (never from the timer ISR).
@@ -514,7 +652,7 @@ void send_heap_stats(std::uint16_t seq, std::uint32_t t_ms) {
 
     std::uint8_t buf[96];
     const std::size_t n = encode_heap(buf, sizeof(buf), seq, t_ms, regions, count);
-    if (n > 0) uart_write_bytes(kUart, buf, n);
+    if (n > 0) transport_write(buf, n);
 }
 
 struct PrevTaskRuntime {
@@ -617,7 +755,7 @@ void send_task_stats(std::uint16_t seq, std::uint32_t t_ms, bool reset_history) 
     }
 
     const std::size_t n_bytes = encode_tasks(task_buf, sizeof(task_buf), seq, t_ms, total_delta, out, n_out);
-    if (n_bytes > 0) uart_write_bytes(kUart, task_buf, n_bytes);
+    if (n_bytes > 0) transport_write(task_buf, n_bytes);
 }
 
 void stop_timers() {
@@ -660,11 +798,11 @@ void start_timers() {
 
 void flush_samples(std::uint32_t& flush_cycles) {
     const std::uint32_t start = esp_cpu_get_cycle_count();
-    std::uint32_t waiting = 0; // time spent blocked in the UART or in settle: not CPU cost
+    std::uint32_t waiting = 0; // time spent blocked in the transport or in settle: not CPU cost
     g_profiler->flush(
         [&](const std::uint8_t* d, std::size_t n) {
             const std::uint32_t t = esp_cpu_get_cycle_count();
-            uart_write_bytes(kUart, d, n); // blocks only if the TX ring buffer is full
+            transport_write(d, n); // blocks only if the TX buffer is full
             waiting += esp_cpu_get_cycle_count() - t;
         },
         [&] {
@@ -711,7 +849,7 @@ void flusher_task(void*) {
 
         std::uint8_t rx[64];
         for (int reads = 0; reads < 4; ++reads) {
-            const int n = uart_read_bytes(kUart, rx, static_cast<std::uint32_t>(sizeof(rx)), 0);
+            const int n = transport_read(rx, sizeof(rx));
             if (n <= 0) break;
             parser.feed(rx, static_cast<std::size_t>(n), [&](const Command& cmd) {
                 switch (cmd.cmd) {
@@ -887,6 +1025,11 @@ extern "C" bool malgrind_start_agent(std::uint16_t rate_hz, bool start_sampling)
     if (started) return true;
     started = true;
 
+    if (!transport_init()) {
+        started = false; // nothing else was set up yet: a later call may retry
+        return false;
+    }
+
     const std::uint16_t init_rate = clamp_rate(rate_hz ? rate_hz : kDefaultRateHz);
     g_default_rate_hz = init_rate;
     static Profiler profiler({"ESP32", kArch, CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 1'000'000u, portNUM_PROCESSORS},
@@ -901,12 +1044,6 @@ extern "C" bool malgrind_start_agent(std::uint16_t rate_hz, bool start_sampling)
 #endif
     g_sampling.store(start_sampling, std::memory_order_release);
 
-    // Console + frames share UART0 through the interrupt-driven driver; plain stdout would busy-wait.
-    if (!uart_is_driver_installed(kUart) && uart_driver_install(kUart, 256, 4096, 0, nullptr, 0) != ESP_OK) {
-        ESP_LOGE(kTag, "UART0 driver install failed");
-        return false;
-    }
-    uart_vfs_dev_use_driver(kUart);
 
     static TimerJob jobs[portNUM_PROCESSORS];
     for (unsigned core = 0; core < portNUM_PROCESSORS; ++core) {

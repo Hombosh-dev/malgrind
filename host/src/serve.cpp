@@ -59,6 +59,16 @@ std::optional<std::string> opt_str_arg(const json& req, const char* key) {
     return req[key].get<std::string>();
 }
 
+unsigned opt_baud_arg(const json& req) {
+    if (!req.contains("baud") || req["baud"].is_null()) return 0;
+    if (!req["baud"].is_number_unsigned()) throw std::runtime_error("invalid argument: baud");
+    const unsigned baud = req["baud"].get<unsigned>();
+    if (baud != 0 && !is_supported_baud(baud)) {
+        throw std::runtime_error(std::format("unsupported baud rate: {}", baud));
+    }
+    return baud;
+}
+
 struct QueryWindow {
     std::optional<unsigned> core;
     Aggregator::Ms window;
@@ -422,6 +432,24 @@ private:
         return out;
     }
 
+    static json telemetry_options_json(const std::vector<TelemetryTransportOption>& options) {
+        json out = json::array();
+        for (const auto& opt : options) {
+            out.push_back({{"id", opt.id},
+                           {"label", opt.label},
+                           {"supports_baud", opt.supports_baud},
+                           {"supports_pins", opt.supports_pins},
+                           {"max_gpio", opt.max_gpio}});
+        }
+        return out;
+    }
+
+    static json supported_bauds_json() {
+        json out = json::array();
+        for (const unsigned b : kSupportedBauds) out.push_back(b);
+        return out;
+    }
+
     static json openocd_status_json(const ProbeInspection& insp) {
         return {
             {"package", insp.openocd_package},
@@ -444,7 +472,8 @@ private:
     }
 
     json probe_serial_report(const Device& dev, const json& req) {
-        const auto r = probe_device(dev, options_.open_source);
+        const unsigned baud = opt_baud_arg(req);
+        const auto r = probe_device(dev, options_.open_source, baud);
         const Family* probed_family = r.agent ? family_for_arch(r.arch) : nullptr;
         const Family* method_family =
             probed_family ? probed_family : (!dev.family_hint.empty() ? family_by_id(dev.family_hint) : nullptr);
@@ -694,6 +723,10 @@ private:
         const auto dev = resolve_serial(device_arg(req));
         std::string project_id;
         const auto settings = settings_arg(req);
+        const unsigned baud = settings.telemetry_baud != 0 ? settings.telemetry_baud : opt_baud_arg(req);
+        if (baud != 0 && !is_supported_baud(baud)) {
+            throw std::runtime_error(std::format("unsupported baud rate: {}", baud));
+        }
         fs::path project_dir, elf = !settings.elf.empty() ? settings.elf : os::from_utf8(opt_str_arg(req, "elf").value_or(""));
         if (!elf.empty() && !fs::exists(elf)) throw std::runtime_error("the firmware ELF does not exist: " + os::to_utf8(elf));
         if (const auto id = opt_str_arg(req, "project"); id && !id->empty()) {
@@ -702,7 +735,7 @@ private:
             project_dir = project.dir;
             if (elf.empty()) elf = project.elf; // a project without code may still have been given its ELF
         }
-        auto source = open_device_source(dev, options_.open_source);
+        auto source = open_device_source(dev, options_.open_source, baud);
         remember_settings(project_id, settings);
         return start_live(std::move(source),
                           {.name = str_arg(req, "name"),
@@ -925,22 +958,30 @@ private:
         const auto& dev = pd.device;
         if (live()) throw std::runtime_error("stop the live run first");
         const auto settings = settings_arg(req);
+        // Resolve any separate telemetry port before flashing so a missing/invalid port fails immediately.
+        const Device telemetry_dev =
+            settings.telemetry_device.empty() ? dev : resolve_serial(settings.telemetry_device);
         // every setting is checked before the board is touched; a typo in a field costs nothing
         const auto plan = make_plan(p, options_.agent_dir, settings);
         write_plan_files(p, options_.agent_dir, plan);
         flash_agent(p, options_.home, options_.backup_dir, plan.build, plan.upload, build_line());
-        auto source = open_after_upload(dev.id, options_.devices ? options_.devices : list_devices, options_.open_source,
-                                        p.family->agent_baud());
+        const unsigned baud = p.family->effective_baud(settings);
+        auto source = open_after_upload(telemetry_dev.id, options_.devices ? options_.devices : list_devices,
+                                        options_.open_source, baud);
         remember_settings(str_arg(req, "project"), settings);
-        return start_live(std::move(source),
-                          {.name = str_arg(req, "name"),
-                           .project = os::to_utf8(p.project.dir),
-                           .env = plan.env,
-                           .port = dev.name.empty() ? dev.path : dev.name,
-                           .device_id = dev.id,
-                           .project_id = str_arg(req, "project"),
-                           .settings = settings},
-                          settings.elf.empty() ? plan.elf : settings.elf, p.project.dir);
+        const bool separate_telemetry = telemetry_dev.id != dev.id;
+        return start_live(
+            std::move(source),
+            {.name = str_arg(req, "name"),
+             .project = os::to_utf8(p.project.dir),
+             .env = plan.env,
+             .port = dev.name.empty() ? dev.path : dev.name,
+             .device_id = dev.id,
+             .telemetry_port = separate_telemetry ? (telemetry_dev.name.empty() ? telemetry_dev.path : telemetry_dev.name) : "",
+             .telemetry_device_id = separate_telemetry ? telemetry_dev.id : "",
+             .project_id = str_arg(req, "project"),
+             .settings = settings},
+            settings.elf.empty() ? plan.elf : settings.elf, p.project.dir);
     }
 
     // ---- run settings -------------------------------------------------------------------------------------------------
@@ -949,13 +990,13 @@ private:
     }
 
     // What a run used is offered again before the next one (the panel is shown every time, pre-filled with it). The two typed
-    // command lines and the ELF are not: they belong to that board and that build. A remembered upload line carries the old
-    // --upload-port, so on another board the header would name one board while the line flashed the other; a remembered ELF
-    // would label a fresh build with the old one's functions. The run itself keeps all of its settings.
+    // command lines, host-side telemetry device, and ELF are not: they belong to that board and that build. Target telemetry
+    // settings (transport, baud, pins) stay. The run itself keeps all of its settings.
     void remember_settings(const std::string& project_id, RunSettings settings) {
         settings.build_command.clear();
         settings.upload_command.clear();
         settings.elf.clear();
+        settings.telemetry_device.clear();
         if (!project_id.empty()) projects_.update(project_id, {.last_settings = std::move(settings)});
     }
 
@@ -969,8 +1010,13 @@ private:
         RunSettings detected;
         detected.elf = project.elf; // a project without code may have been given its ELF
         if (mode == "attach") {
+            const auto settings = settings_arg(req);
             result["detected"] = detected;
             result["caps"] = {{"memcheck", false}};
+            result["supported_bauds"] = supported_bauds_json();
+            if (settings.telemetry_baud != 0 && !is_supported_baud(settings.telemetry_baud)) {
+                result["error"] = std::format("unsupported baud rate: {}", settings.telemetry_baud);
+            }
             return result;
         }
         if (mode == "no_flash") {
@@ -1054,20 +1100,30 @@ private:
         detected.env = p.env;
         detected.rate_hz = kDefaultRateHz;
         detected.elf.clear(); // a new run finds its ELF after the build: nothing to offer here
+        detected.telemetry_transport = p.family ? p.family->default_telemetry_transport() : "";
+        detected.telemetry_baud = p.family ? p.family->agent_baud() : 0;
         result["detected"] = detected;
         result["caps"] = {{"memcheck", p.family ? p.family->caps().memcheck : false}};
         result["envs"] = p.project.envs;
+        result["supported_bauds"] = supported_bauds_json();
+        result["telemetry_options"] = p.family ? telemetry_options_json(p.family->telemetry_options()) : json::array();
         const auto detected_plan = make_plan(p, options_.agent_dir, {});
         result["elf_hint"] = os::to_utf8(detected_plan.elf); // where the build puts it; used when no ELF is chosen
         result["detected_commands"] = {{"build", detected_plan.build_text}, {"upload", detected_plan.upload_text}};
         result["warning"] = "";
         try {
             const auto settings = settings_arg(req);
+            if (!settings.telemetry_device.empty()) (void)resolve_serial(settings.telemetry_device);
             const auto plan = make_plan(p, options_.agent_dir, settings);
             result["commands"] = {{"build", plan.build_text}, {"upload", plan.upload_text}, {"env", plan.build.env}};
+            std::string warn = plan.warning;
             // a typed upload line replaces the one that names the chosen board: say so when it names no board at all
-            if (!settings.upload_command.empty() && plan.upload_text.find(p.port) == std::string::npos)
-                result["warning"] = "the upload command does not mention " + p.port + ", the board you chose: make sure it flashes that one";
+            if (!settings.upload_command.empty() && plan.upload_text.find(p.port) == std::string::npos) {
+                const std::string upload_warn =
+                    "the upload command does not mention " + p.port + ", the board you chose: make sure it flashes that one";
+                warn = warn.empty() ? upload_warn : (warn + " " + upload_warn);
+            }
+            result["warning"] = warn;
         } catch (const std::exception& e) {
             result["error"] = e.what();
         }

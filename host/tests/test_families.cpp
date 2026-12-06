@@ -328,15 +328,58 @@ void esptool_parsing_and_agent_image() {
 
 void sdkconfig_merge_checks() {
     const auto agent = slurp(fs::path(MALGRIND_SOURCE_DIR) / "agent/esp32/sdkconfig.agent");
-    assert(contains(agent, "CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600"));
+    assert(contains(agent, "CONFIG_GPTIMER_ISR_IRAM_SAFE=y"));
+    assert(!contains(agent, "CONFIG_ESP_CONSOLE_UART_"));
     const auto merged = merge_sdkconfig("CONFIG_A=1\n# CONFIG_GPTIMER_ISR_IRAM_SAFE is not set\nCONFIG_ESP_CONSOLE_UART_BAUDRATE=115200\n"
                                         "CONFIG_ESP_CONSOLE_UART_DEFAULT=y\n# CONFIG_B is not set",
-                                        agent);
+                                        agent + "\n# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set\nCONFIG_ESP_CONSOLE_UART_CUSTOM=y\n"
+                                                "CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600\n");
     assert(contains(merged, "CONFIG_A=1\n") && contains(merged, "# CONFIG_B is not set\n"));
     assert(contains(merged, "CONFIG_GPTIMER_ISR_IRAM_SAFE=y\n") && contains(merged, "CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600\n"));
     assert(contains(merged, "# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set\n") && contains(merged, "CONFIG_ESP_CONSOLE_UART_CUSTOM=y\n"));
     assert(!contains(merged, "115200") && !contains(merged, "IRAM_SAFE is not set") && !contains(merged, "UART_DEFAULT=y"));
-    assert(!contains(merged, "DEFAULT and CUSTOM are one"));
+}
+
+void esp32_telemetry_options_and_validation() {
+    const Family& esp = esp32_family();
+    const auto opts = esp.telemetry_options();
+    assert(opts.size() == 4);
+    assert(opts[0].id == "uart0" && opts[0].supports_baud && opts[0].supports_pins && opts[0].max_gpio == 54);
+    assert(opts[1].id == "uart1" && opts[2].id == "uart2");
+    assert(opts[3].id == "usb_jtag" && !opts[3].supports_baud && !opts[3].supports_pins);
+    assert(esp.default_telemetry_transport() == "uart0");
+    assert(esp.effective_baud({}) == kEsp32AgentBaud);
+    assert(esp.effective_baud({.telemetry_baud = 115200}) == 115200);
+
+    ProjectInfo classic{"/tmp/p", {"dev"}, "dev", {{"dev", "espressif32"}}, {{"dev", "espidf"}}, {{"dev", "esp32dev"}}, {{"dev", "esp32"}}};
+    ProjectInfo s3{"/tmp/p", {"s3"}, "s3", {{"s3", "espressif32"}}, {{"s3", "espidf"}}, {{"s3", "esp32-s3-devkitc-1"}}, {{"s3", "esp32s3"}}};
+    ProjectInfo c3{"/tmp/p", {"c3"}, "c3", {{"c3", "espressif32"}}, {{"c3", "espidf"}}, {{"c3", "esp32-c3-devkitm-1"}}, {{"c3", "esp32c3"}}};
+    ProjectInfo s2{"/tmp/p", {"s2"}, "s2", {{"s2", "espressif32"}}, {{"s2", "espidf"}}, {{"s2", "esp32-s2-saola-1"}}, {{"s2", "esp32s2"}}};
+
+    std::string warn;
+    assert(esp.validate_telemetry({}, classic, "dev", warn).empty() && warn.empty());
+    assert(!esp.validate_telemetry({.telemetry_transport = "spi0"}, classic, "dev", warn).empty());
+    assert(!esp.validate_telemetry({.telemetry_baud = 12345}, classic, "dev", warn).empty());
+    assert(!esp.validate_telemetry({.telemetry_tx_pin = 55}, classic, "dev", warn).empty());
+    assert(!esp.validate_telemetry({.telemetry_rx_pin = -2}, classic, "dev", warn).empty());
+    assert(!esp.validate_telemetry({.telemetry_tx_pin = 17, .telemetry_rx_pin = 17}, classic, "dev", warn).empty());
+    assert(!esp.validate_telemetry({.telemetry_transport = "usb_jtag", .telemetry_tx_pin = 1}, s3, "s3", warn).empty());
+
+    // Classic ESP32: uart1 without tx_pin warns (GPIO 9/10 flash), usb_jtag rejected, uart2 allowed.
+    assert(esp.validate_telemetry({.telemetry_transport = "uart1"}, classic, "dev", warn).empty() && !warn.empty());
+    assert(esp.validate_telemetry({.telemetry_transport = "uart1", .telemetry_tx_pin = 17, .telemetry_rx_pin = 16}, classic, "dev", warn).empty() && warn.empty());
+    assert(esp.validate_telemetry({.telemetry_transport = "uart2"}, classic, "dev", warn).empty() && warn.empty());
+    assert(!esp.validate_telemetry({.telemetry_transport = "usb_jtag"}, classic, "dev", warn).empty());
+
+    // ESP32-C3 & S2: uart2 rejected; C3 allows usb_jtag, S2 rejects usb_jtag.
+    assert(!esp.validate_telemetry({.telemetry_transport = "uart2"}, c3, "c3", warn).empty());
+    assert(esp.validate_telemetry({.telemetry_transport = "usb_jtag"}, c3, "c3", warn).empty() && warn.empty());
+    assert(!esp.validate_telemetry({.telemetry_transport = "uart2"}, s2, "s2", warn).empty());
+    assert(!esp.validate_telemetry({.telemetry_transport = "usb_jtag"}, s2, "s2", warn).empty());
+
+    // ESP32-S3: uart2 and usb_jtag both allowed.
+    assert(esp.validate_telemetry({.telemetry_transport = "uart2"}, s3, "s3", warn).empty() && warn.empty());
+    assert(esp.validate_telemetry({.telemetry_transport = "usb_jtag"}, s3, "s3", warn).empty() && warn.empty());
 }
 
 void esp32_extra_symbol_files() {
@@ -1155,6 +1198,7 @@ int main() {
     agent_commands_preview_and_write();
     esptool_parsing_and_agent_image();
     sdkconfig_merge_checks();
+    esp32_telemetry_options_and_validation();
     esp32_extra_symbol_files();
     esp32_openocd_target_inference();
     stm32_metadata_and_usb();

@@ -77,12 +77,18 @@ std::optional<Options> parse(const std::vector<std::string>& args) {
             o.values["probe"] = "1";
             continue;
         }
-        static constexpr std::string_view kValued[] = {"--device", "--port", "--elf", "--project", "--env", "--name", "--http-port",
-                                                       "--folded", "--data-dir", "--agent-dir"};
+        static constexpr std::string_view kValued[] = {
+            "--device",   "--port",     "--elf",      "--project",         "--env",
+            "--name",     "--http-port","--folded",   "--data-dir",        "--agent-dir",
+            "--baud",     "--transport","--tx-pin",   "--rx-pin",          "--telemetry-device",
+            "--telemetry-port",
+        };
         if (std::ranges::find(kValued, key) == std::end(kValued) || i + 1 >= args.size()) return std::nullopt;
         const std::string& val = args[++i];
         if (key == "--port") {
             o.values.try_emplace("device", val);
+        } else if (key == "--telemetry-port") {
+            o.values.try_emplace("telemetry-device", val);
         } else {
             o.values[std::string(key.substr(2))] = val;
         }
@@ -90,22 +96,47 @@ std::optional<Options> parse(const std::vector<std::string>& args) {
     return o;
 }
 
-// --device/--port if given, otherwise the only serial device found. Says why when it cannot decide.
-std::optional<Device> resolve_serial_device(const Options& o, const ServeOptions& defaults) {
+unsigned parse_baud_option(const Options& o) {
+    const auto raw = o.get("baud");
+    if (raw.empty()) return 0;
+    unsigned baud = 0;
+    const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), baud);
+    if (ec != std::errc{} || ptr != raw.data() + raw.size() || !is_supported_baud(baud)) {
+        throw std::runtime_error("unsupported --baud value: " + raw);
+    }
+    return baud;
+}
+
+int parse_pin_option(const Options& o, const std::string& key) {
+    const auto raw = o.get(key);
+    if (raw.empty()) return -1;
+    int pin = -1;
+    const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), pin);
+    if (ec != std::errc{} || ptr != raw.data() + raw.size()) {
+        throw std::runtime_error("invalid --" + key + " value: " + raw);
+    }
+    return pin;
+}
+
+std::optional<Device> resolve_serial_ref(const std::string& ref, const ServeOptions& defaults) {
     const auto all = defaults.devices ? defaults.devices() : list_devices();
-    if (const auto ref = o.get("device"); !ref.empty()) {
-        if (const auto dev = resolve_device(ref, all)) {
-            if (dev->kind == DeviceKind::Serial) return *dev;
-            std::cerr << "device " << ref << " is not a serial port\n";
-            return std::nullopt;
-        }
-        if (ref == "-") return Device{.id = "", .kind = DeviceKind::Serial, .path = "-", .name = "stdin"}; // `host_runner | attach`
-        if (std::error_code ec; fs::exists(os::from_utf8(ref), ec)) {
-            return Device{.id = "", .kind = DeviceKind::Serial, .path = ref, .name = os::to_utf8(os::from_utf8(ref).filename())};
-        }
-        std::cerr << "device " << ref << " is not plugged in\n";
+    if (const auto dev = resolve_device(ref, all)) {
+        if (dev->kind == DeviceKind::Serial) return *dev;
+        std::cerr << "device " << ref << " is not a serial port\n";
         return std::nullopt;
     }
+    if (ref == "-") return Device{.id = "", .kind = DeviceKind::Serial, .path = "-", .name = "stdin"}; // `host_runner | attach`
+    if (std::error_code ec; fs::exists(os::from_utf8(ref), ec)) {
+        return Device{.id = "", .kind = DeviceKind::Serial, .path = ref, .name = os::to_utf8(os::from_utf8(ref).filename())};
+    }
+    std::cerr << "device " << ref << " is not plugged in\n";
+    return std::nullopt;
+}
+
+// --device/--port if given, otherwise the only serial device found. Says why when it cannot decide.
+std::optional<Device> resolve_serial_device(const Options& o, const ServeOptions& defaults) {
+    if (const auto ref = o.get("device"); !ref.empty()) return resolve_serial_ref(ref, defaults);
+    const auto all = defaults.devices ? defaults.devices() : list_devices();
     std::vector<Device> serials;
     for (const auto& d : all) {
         if (d.kind == DeviceKind::Serial) serials.push_back(d);
@@ -127,13 +158,14 @@ std::optional<Device> resolve_serial_device(const Options& o, const ServeOptions
 
 int devices_command(const Options& o, const ServeOptions& defaults) {
     const bool probe = !o.get("probe").empty();
+    const unsigned baud = parse_baud_option(o);
     for (const auto& d : (defaults.devices ? defaults.devices() : list_devices())) {
         std::cout << d.id << "  " << d.name << "  " << d.title;
         if (probe && d.kind == DeviceKind::Serial) {
             if (!d.access.ok) {
                 std::cout << "  [no permission]";
             } else {
-                const auto p = probe_device(d, defaults.open_source);
+                const auto p = probe_device(d, defaults.open_source, baud);
                 if (p.agent) {
                     std::cout << "  [agent: " << arch_name(p.arch) << ", " << p.ncores << " cores]";
                 } else if (p.busy) {
@@ -189,14 +221,25 @@ std::string today() {
 
 // Records `source` as a new run and shows it until Ctrl-C or the board stops sending.
 int watch(std::unique_ptr<ByteSource> source, const Device& dev, const Options& o, const ServeOptions& defaults,
-          const fs::path& project, fs::path elf) {
+          const fs::path& project, fs::path elf, const std::optional<Device>& telemetry_dev = std::nullopt,
+          std::optional<RunSettings> settings = std::nullopt) {
     RunStore store(o.get("data-dir").empty() ? defaults.data_dir : fs::path(o.get("data-dir")));
     const std::string port_label = dev.name.empty() ? dev.path : dev.name;
     const auto name = o.get("name", (project.empty() ? port_label : project.filename().string()) + " " + today());
+    const bool separate_telemetry = telemetry_dev && telemetry_dev->path != dev.path;
 
     std::shared_ptr<Session> session = Session::live(
         std::move(source),
-        store.create({.name = name, .project = project.string(), .env = o.get("env"), .port = port_label, .device_id = dev.id}),
+        store.create(
+            {.name = name,
+             .project = project.string(),
+             .env = o.get("env"),
+             .port = port_label,
+             .device_id = dev.id,
+             .telemetry_port =
+                 separate_telemetry ? (telemetry_dev->name.empty() ? telemetry_dev->path : telemetry_dev->name) : "",
+             .telemetry_device_id = separate_telemetry ? telemetry_dev->id : "",
+             .settings = std::move(settings)}),
         std::move(elf), project, [](const json& e) {
             const auto kind = e["event"].get<std::string>();
             if (kind == "log") std::cout << e["text"].get<std::string>() << std::flush;
@@ -222,17 +265,33 @@ int watch(std::unique_ptr<ByteSource> source, const Device& dev, const Options& 
 int attach(const Options& o, const ServeOptions& defaults) {
     const auto dev = resolve_serial_device(o, defaults);
     if (!dev) return 2;
+    const unsigned baud = parse_baud_option(o);
     // the old rule: look for the firmware in the current directory and firmware/*
     const fs::path project = o.get("project").empty() ? fs::path(".") : fs::path(o.get("project"));
     auto source = (dev->id.empty() && !defaults.open_source)
-        ? open_source(dev->path)
-        : open_device_source(*dev, defaults.open_source);
+        ? open_source(dev->path, baud)
+        : open_device_source(*dev, defaults.open_source, baud);
     return watch(std::move(source), *dev, o, defaults, project, o.get("elf"));
 }
 
 int run_command(const Options& o, const ServeOptions& defaults) {
     const auto dev = resolve_serial_device(o, defaults);
     if (!dev) return 2;
+    RunSettings settings;
+    settings.env = o.get("env");
+    settings.telemetry_transport = o.get("transport");
+    settings.telemetry_baud = parse_baud_option(o);
+    settings.telemetry_tx_pin = parse_pin_option(o, "tx-pin");
+    settings.telemetry_rx_pin = parse_pin_option(o, "rx-pin");
+    settings.telemetry_device = o.get("telemetry-device");
+
+    Device telemetry_dev = *dev;
+    if (!settings.telemetry_device.empty()) {
+        const auto resolved = resolve_serial_ref(settings.telemetry_device, defaults);
+        if (!resolved) return 2;
+        telemetry_dev = *resolved;
+    }
+
     fs::path dir = o.get("project");
     if (dir.empty()) {
         std::string why;
@@ -246,16 +305,17 @@ int run_command(const Options& o, const ServeOptions& defaults) {
     }
     const fs::path agent_dir = o.get("agent-dir").empty() ? defaults.agent_dir : fs::path(o.get("agent-dir"));
     const auto p = prepare_project(defaults.home, dir, o.get("env"), dev->path);
-    const auto plan = make_plan(p, agent_dir, {}); // the detected commands: the terminal has no settings panel
+    const auto plan = make_plan(p, agent_dir, settings);
+    if (!plan.warning.empty()) std::cerr << "warning: " << plan.warning << "\n";
     write_plan_files(p, agent_dir, plan);
     flash_agent(p, defaults.home, defaults.backup_dir, plan.build, plan.upload, [](std::string_view line) { std::cerr << line << "\n"; });
     Options with = o;
     with.values["env"] = p.env;
-    auto source = dev->id.empty()
-        ? open_after_upload(dev->path, [&] { return std::vector<Device>{*dev}; }, defaults.open_source, p.family->agent_baud())
-        : open_after_upload(dev->id, defaults.devices ? defaults.devices : list_devices, defaults.open_source,
-                            p.family->agent_baud());
-    return watch(std::move(source), *dev, with, defaults, p.project.dir, plan.elf);
+    const unsigned baud = p.family->effective_baud(settings);
+    auto source = telemetry_dev.id.empty()
+        ? open_after_upload(telemetry_dev.path, [&] { return std::vector<Device>{telemetry_dev}; }, defaults.open_source, baud)
+        : open_after_upload(telemetry_dev.id, defaults.devices ? defaults.devices : list_devices, defaults.open_source, baud);
+    return watch(std::move(source), *dev, with, defaults, p.project.dir, plan.elf, telemetry_dev, settings);
 }
 
 int restore(const Options& o, const ServeOptions& defaults) {
@@ -271,6 +331,7 @@ int restore(const Options& o, const ServeOptions& defaults) {
 int detect(const Options& o, const ServeOptions& defaults) {
     const auto dev = resolve_serial_device(o, defaults);
     if (!dev) return 2;
+    const unsigned baud = parse_baud_option(o);
     if (const auto pio = find_pio(defaults.home)) {
         try {
             const auto id = identify_board({defaults.home, *pio, defaults.agent_dir}, dev->path, {}, dev->family_hint);
@@ -281,7 +342,7 @@ int detect(const Options& o, const ServeOptions& defaults) {
         } catch (const std::exception&) {}
     }
     std::cout << "could not identify the board; listening for a malgrind frame...\n";
-    const auto probe = probe_device(*dev, defaults.open_source);
+    const auto probe = probe_device(*dev, defaults.open_source, baud);
     if (!probe.agent) {
         std::cerr << (probe.busy ? "the port is busy\n" : probe.denied ? "no permission to open the port\n" : "no chip found\n");
         return 1;
@@ -302,15 +363,20 @@ const char* const kCliUsage = R"(malgrind-cli: live flamegraph profiler for micr
   malgrind-cli serve    the protocol of the malgrind app, on stdin/stdout
 
 Everything is detected automatically. Override only when needed:
-  --device REF    device id, port path, or port name (`--port` is an alias; default: the only serial device)
-  --elf FILE      firmware ELF for function names (default: newest matching one under --project, `.` or firmware/*)
-  --project DIR   PlatformIO project for `run` (default: . or the only firmware/*/platformio.ini)
-  --env NAME      PlatformIO environment (default: the project's default_envs)
-  --name NAME     name of the run in the history (default: project folder and date)
-  --http-port N   viewer port (default: 8000, or the next free one)
-  --no-open       do not open the browser
-  --folded FILE   write folded stacks (flamegraph.pl, speedscope) when stopped
-  --data-dir DIR  where runs are stored        --agent-dir DIR  where agent/<family>/ is
+  --device REF          device id, port path, or port name (`--port` is an alias; default: the only serial device)
+  --telemetry-device R  separate host serial port for telemetry (`--telemetry-port` is an alias; default: same as --device)
+  --transport ID        target telemetry transport for `run` (e.g. uart0, uart1, uart2, usb_jtag)
+  --baud N              serial baud rate for telemetry/probing (e.g. 115200, 921600)
+  --tx-pin N            target telemetry TX GPIO pin for `run` (-1: default)
+  --rx-pin N            target telemetry RX GPIO pin for `run` (-1: default)
+  --elf FILE            firmware ELF for function names (default: newest matching one under --project, `.` or firmware/*)
+  --project DIR         PlatformIO project for `run` (default: . or the only firmware/*/platformio.ini)
+  --env NAME            PlatformIO environment (default: the project's default_envs)
+  --name NAME           name of the run in the history (default: project folder and date)
+  --http-port N         viewer port (default: 8000, or the next free one)
+  --no-open             do not open the browser
+  --folded FILE         write folded stacks (flamegraph.pl, speedscope) when stopped
+  --data-dir DIR        where runs are stored        --agent-dir DIR  where agent/<family>/ is
 )";
 
 void cli_request_stop() noexcept { g_stop = true; }

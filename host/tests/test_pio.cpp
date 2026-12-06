@@ -140,16 +140,98 @@ void relative_paths_become_absolute() {
 
 void merge_keeps_user_keys() {
     const auto agent = slurp(fs::path(MALGRIND_SOURCE_DIR) / "agent/esp32/sdkconfig.agent");
-    assert(contains(agent, "CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600"));
+    assert(contains(agent, "CONFIG_GPTIMER_ISR_IRAM_SAFE=y"));
+    assert(!contains(agent, "CONFIG_ESP_CONSOLE_UART_")); // console overrides are emitted dynamically by write_agent_sdkconfig
     const auto merged = merge_sdkconfig("CONFIG_A=1\n# CONFIG_GPTIMER_ISR_IRAM_SAFE is not set\nCONFIG_ESP_CONSOLE_UART_BAUDRATE=115200\n"
                                         "CONFIG_ESP_CONSOLE_UART_DEFAULT=y\n# CONFIG_B is not set",
-                                        agent);
+                                        agent + "\n# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set\nCONFIG_ESP_CONSOLE_UART_CUSTOM=y\n"
+                                                "CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600\n");
     assert(contains(merged, "CONFIG_A=1\n") && contains(merged, "# CONFIG_B is not set\n")); // user keys survive
     assert(contains(merged, "CONFIG_GPTIMER_ISR_IRAM_SAFE=y\n") && contains(merged, "CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600\n"));
     assert(contains(merged, "# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set\n") && contains(merged, "CONFIG_ESP_CONSOLE_UART_CUSTOM=y\n"));
     assert(!contains(merged, "115200") && !contains(merged, "IRAM_SAFE is not set") && !contains(merged, "UART_DEFAULT=y"));
-    assert(!contains(merged, "DEFAULT and CUSTOM are one")); // the agent file's comments are not copied
     assert(merge_sdkconfig("", agent).ends_with("\n") && merge_sdkconfig("X", "CONFIG_Y=1\n") == "X\nCONFIG_Y=1\n");
+}
+
+void write_agent_sdkconfig_transports() {
+    const auto dir = fresh("malgrind_pio_transports");
+    write(dir / "platformio.ini", "[env:s3]\nplatform = espressif32\nframework = espidf\nboard = esp32-s3-devkitc-1\n");
+    const ProjectInfo project{dir, {"s3"}, "s3"};
+    const fs::path agent = fs::absolute(MALGRIND_SOURCE_DIR).lexically_normal();
+    const auto out = dir / ".pio/malgrind/sdkconfig.s3";
+
+    // 1. Default UART0 shares console at configured baud.
+    write(dir / "sdkconfig.s3", "CONFIG_ESP_CONSOLE_UART_DEFAULT=y\n");
+    RunSettings s;
+    s.telemetry_transport = "uart0";
+    s.telemetry_baud = 115200;
+    write_agent_sdkconfig(project, "s3", agent, s);
+    {
+        const auto txt = slurp(out);
+        assert(contains(txt, "# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set\n"));
+        assert(contains(txt, "CONFIG_ESP_CONSOLE_UART_CUSTOM=y\n"));
+        assert(contains(txt, "CONFIG_ESP_CONSOLE_UART_NUM=0\n"));
+        assert(contains(txt, "CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_TRANSPORT_UART=y\n"));
+        assert(contains(txt, "# CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG is not set\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_NUM=0\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_BAUD=115200\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_TX_GPIO=-1\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_RX_GPIO=-1\n"));
+    }
+
+    // 2. UART0 when user console is USB-Serial-JTAG: no console UART override emitted.
+    write(dir / "sdkconfig.s3", "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y\n");
+    write_agent_sdkconfig(project, "s3", agent, s);
+    {
+        const auto txt = slurp(out);
+        assert(contains(txt, "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y\n"));
+        assert(!contains(txt, "CONFIG_ESP_CONSOLE_UART_CUSTOM"));
+        assert(!contains(txt, "CONFIG_ESP_CONSOLE_UART_BAUDRATE"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_NUM=0\n"));
+    }
+
+    // 3. UART1 with custom pins: zero CONFIG_ESP_CONSOLE_* overrides.
+    write(dir / "sdkconfig.s3", "CONFIG_ESP_CONSOLE_UART_DEFAULT=y\n");
+    RunSettings u1;
+    u1.telemetry_transport = "uart1";
+    u1.telemetry_baud = 460800;
+    u1.telemetry_tx_pin = 17;
+    u1.telemetry_rx_pin = 16;
+    write_agent_sdkconfig(project, "s3", agent, u1);
+    {
+        const auto txt = slurp(out);
+        assert(contains(txt, "CONFIG_ESP_CONSOLE_UART_DEFAULT=y\n"));
+        assert(!contains(txt, "CONFIG_ESP_CONSOLE_UART_CUSTOM"));
+        assert(contains(txt, "CONFIG_MALGRIND_TRANSPORT_UART=y\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_NUM=1\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_BAUD=460800\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_TX_GPIO=17\n"));
+        assert(contains(txt, "CONFIG_MALGRIND_UART_RX_GPIO=16\n"));
+    }
+
+    // 4. USB-Serial-JTAG without user USJ console disables secondary USJ console.
+    RunSettings usj;
+    usj.telemetry_transport = "usb_jtag";
+    write_agent_sdkconfig(project, "s3", agent, usj);
+    {
+        const auto txt = slurp(out);
+        assert(contains(txt, "CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG=y\n"));
+        assert(contains(txt, "# CONFIG_MALGRIND_TRANSPORT_UART is not set\n"));
+        assert(contains(txt, "CONFIG_ESP_CONSOLE_SECONDARY_NONE=y\n"));
+        assert(contains(txt, "# CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG is not set\n"));
+    }
+
+    // 5. USB-Serial-JTAG with user USJ console keeps secondary console keys untouched.
+    write(dir / "sdkconfig.s3", "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y\n");
+    write_agent_sdkconfig(project, "s3", agent, usj);
+    {
+        const auto txt = slurp(out);
+        assert(contains(txt, "CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG=y\n"));
+        assert(!contains(txt, "CONFIG_ESP_CONSOLE_SECONDARY_NONE=y"));
+    }
+
+    fs::remove_all(dir);
 }
 
 void agent_build_leaves_the_project_alone() {
@@ -261,6 +343,7 @@ int main() {
     unsupported_projects_are_refused();
     relative_paths_become_absolute();
     merge_keeps_user_keys();
+    write_agent_sdkconfig_transports();
     agent_build_leaves_the_project_alone();
     build_without_upload_and_stable_sdkconfig();
     plain_flash_has_no_agent();

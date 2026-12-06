@@ -1,8 +1,17 @@
 // Run settings self-check: the command-line splitter, and how settings turn into the commands of a run.
+#include "env.hpp"
 #include "families/family.hpp"
 #include "os/paths.hpp"
+#include "os/tools.hpp"
+#include "pipe_stream.hpp"
 #include "plan.hpp"
+#include "serve.hpp"
 #include "settings.hpp"
+#include "stream.hpp"
+
+#ifndef _WIN32
+#include "pty.hpp"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -12,6 +21,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
+#include <thread>
 
 using namespace malgrind::host;
 namespace fs = std::filesystem;
@@ -283,6 +294,217 @@ void target_cfg_validation_and_probe_plan() {
     fs::remove_all(root);
 }
 
+void telemetry_settings_and_plan() {
+    assert(is_supported_baud(115200) && is_supported_baud(921600) && is_supported_baud(2000000));
+    assert(!is_supported_baud(0) && !is_supported_baud(12345));
+
+    std::string err;
+    assert(sanitize_telemetry_transport("", err) == std::optional<std::string>{""});
+    assert(sanitize_telemetry_transport("  UART1 ", err) == std::optional<std::string>{"uart1"});
+    assert(sanitize_telemetry_transport("usb_jtag", err) == std::optional<std::string>{"usb_jtag"});
+    for (const std::string_view bad : {std::string_view{"   "}, std::string_view{"-uart0"}, std::string_view{"uart 1"},
+                                       std::string_view{"uart1\n"}, std::string_view{"uart1;rm"}}) {
+        err.clear();
+        assert(!sanitize_telemetry_transport(bad, err).has_value() && !err.empty());
+    }
+
+    RunSettings s;
+    s.telemetry_transport = "uart1";
+    s.telemetry_baud = 460800;
+    s.telemetry_tx_pin = 17;
+    s.telemetry_rx_pin = 16;
+    s.telemetry_device = "usb-serial-2";
+    const nlohmann::json j = s;
+    assert(j["telemetry_transport"] == "uart1" && j["telemetry_baud"] == 460800 && j["telemetry_tx_pin"] == 17 &&
+           j["telemetry_rx_pin"] == 16 && j["telemetry_device"] == "usb-serial-2");
+    assert(j.get<RunSettings>() == s);
+    assert(nlohmann::json::parse(R"({"telemetry_baud":"fast","telemetry_tx_pin":"x"})").get<RunSettings>() == RunSettings{});
+
+    // make_plan propagates telemetry validation & warnings, and write_plan_files forwards telemetry to sdkconfig.
+    World w;
+    auto p = w.prepared();
+    p.project.boards["a"] = "esp32dev";
+    const auto warn_plan = make_plan(p, kAgent, {.telemetry_transport = "uart1", .telemetry_baud = 115200});
+    assert(!warn_plan.warning.empty());
+    write_plan_files(p, kAgent, warn_plan);
+    const auto sdk = slurp(w.project / ".pio/malgrind/sdkconfig.a");
+    assert(contains(sdk, "CONFIG_MALGRIND_UART_NUM=1\n") && contains(sdk, "CONFIG_MALGRIND_UART_BAUD=115200\n"));
+    assert(!contains(sdk, "CONFIG_ESP_CONSOLE_UART_CUSTOM=y"));
+}
+
+void serve_separate_telemetry_device_and_baud() {
+    const fs::path root = fs::canonical(fs::temp_directory_path()) / "malgrind_serve_telemetry";
+    fs::remove_all(root);
+    fs::create_directories(root / "proj");
+    std::ofstream(root / "proj/platformio.ini") << "[env:esp32s3]\nplatform = espressif32\nframework = espidf\nboard = esp32-s3-devkitc-1\n";
+
+    // Fake pio + esptool so flash_agent succeeds cleanly without real hardware.
+    const fs::path fake_tool = fs::path(MALGRIND_HELPER_ECHO).parent_path() / os::exe_name("fake_tool");
+    fs::create_directories(root / "home/bin");
+    fs::create_directories(root / "home/.platformio/packages/tool-esptoolpy");
+    fs::copy_file(fake_tool, root / "home/bin" / os::exe_name("pio"), fs::copy_options::overwrite_existing);
+    std::ofstream(root / "home/.platformio/packages/tool-esptoolpy/esptool.py") << "# fake\n";
+    const fs::path penv_py = os::venv_bin(root / "home/.platformio/penv") / os::exe_name("python");
+    fs::create_directories(penv_py.parent_path());
+    fs::copy_file(fake_tool, penv_py, fs::copy_options::overwrite_existing);
+
+    ScopedEnv save_path("PATH", os::to_utf8(root / "home/bin"));
+    ScopedEnv save_core("PLATFORMIO_CORE_DIR", std::nullopt);
+    ScopedEnv save_drive("SystemDrive", std::nullopt);
+
+    std::ofstream(root / "fake-telem") << "";
+#ifndef _WIN32
+    Pty flash_pty;
+    const std::string flash_path = flash_pty.slave;
+#else
+    std::ofstream(root / "fake-flash") << "";
+    const std::string flash_path = os::to_utf8(root / "fake-flash");
+#endif
+
+    Device flash_dev;
+    flash_dev.id = "dev-flash";
+    flash_dev.kind = DeviceKind::Serial;
+    flash_dev.path = flash_path;
+    flash_dev.name = "fake-flash";
+    flash_dev.title = "Flash UART";
+    flash_dev.access.ok = true;
+
+    Device telem_dev;
+    telem_dev.id = "dev-telem";
+    telem_dev.kind = DeviceKind::Serial;
+    telem_dev.path = os::to_utf8(root / "fake-telem");
+    telem_dev.name = "fake-telem";
+    telem_dev.title = "Telemetry UART";
+    telem_dev.access.ok = true;
+
+    std::mutex mu;
+    std::vector<std::pair<std::string, unsigned>> opened;
+
+    ServeOptions opts;
+    opts.home = root / "home";
+    opts.data_dir = root / "runs";
+    opts.backup_dir = root / "backups";
+    opts.projects_dir = root / "projects";
+    opts.agent_dir = kAgent;
+    opts.devices = [=] { return std::vector<Device>{flash_dev, telem_dev}; };
+    opts.open_source = [&](const Device& d, unsigned baud) -> std::variant<std::unique_ptr<ByteSource>, os::OpenFailure> {
+        {
+            std::scoped_lock lk(mu);
+            opened.emplace_back(d.id, baud);
+        }
+        malgrind::HelloPayload hello{};
+        hello.arch = malgrind::Arch::Xtensa;
+        hello.ncores = 2;
+        hello.cpu_hz = 240'000'000;
+        hello.agent_ver = 2;
+        hello.caps = malgrind::kCapSamples;
+        hello.state = 1;
+        hello.rate_hz = 997;
+        hello.analyses = malgrind::kCapSamples;
+        auto src = std::make_unique<MemorySource>(d.path);
+        src->push(make_hello_frame(hello));
+        return src;
+    };
+
+    InPipe in_buf;
+    OutPipe out_buf;
+    std::istream in_stream(&in_buf);
+    std::ostream out_stream(&out_buf);
+    std::thread server([&] { (void)serve(in_stream, out_stream, opts); });
+
+    auto call = [&](nlohmann::json req) -> nlohmann::json {
+        static int next_id = 1;
+        const int id = next_id++;
+        req["id"] = id;
+        in_buf.push(req.dump());
+        for (;;) {
+            const auto line = out_buf.next();
+            assert(line.has_value() && "server closed unexpectedly");
+            const auto msg = nlohmann::json::parse(*line);
+            if (msg.contains("id") && msg["id"] == id) return msg;
+        }
+    };
+
+    // Add project
+    const auto added = call({{"cmd", "project_add"}, {"source", "folder"}, {"dir", os::to_utf8(root / "proj")}});
+    assert(added["ok"] == true);
+    const std::string proj_id = added["result"]["id"].get<std::string>();
+
+    // Probe with custom baud passes baud to open_source; unsupported baud fails.
+    const auto p_ok = call({{"cmd", "probe"}, {"device", "dev-telem"}, {"baud", 115200}});
+    assert(p_ok["ok"] == true && p_ok["result"]["agent"] == true);
+    {
+        std::scoped_lock lk(mu);
+        assert(!opened.empty() && opened.back() == std::make_pair(std::string("dev-telem"), 115200u));
+    }
+    const auto p_bad = call({{"cmd", "probe"}, {"device", "dev-telem"}, {"baud", 12345}});
+    assert(p_bad["ok"] == false);
+
+    // run_plan exposes telemetry metadata and validates telemetry_device.
+    const auto rp = call({{"cmd", "run_plan"}, {"project", proj_id}, {"device", "dev-flash"}, {"mode", "new_run"}});
+    assert(rp["ok"] == true && rp["result"]["error"] == "");
+    assert(rp["result"]["detected"]["telemetry_transport"] == "uart0");
+    assert(rp["result"]["detected"]["telemetry_baud"] == 921600);
+    assert(rp["result"]["supported_bauds"].is_array() && !rp["result"]["supported_bauds"].empty());
+    assert(rp["result"]["telemetry_options"].is_array() && rp["result"]["telemetry_options"].size() == 4);
+
+    const auto rp_bad = call({{"cmd", "run_plan"},
+                              {"project", proj_id},
+                              {"device", "dev-flash"},
+                              {"mode", "new_run"},
+                              {"settings", {{"telemetry_device", "missing-port"}}}});
+    assert(rp_bad["ok"] == true && contains(rp_bad["result"]["error"].get<std::string>(), "missing-port"));
+
+#ifndef _WIN32
+    // new_run with separate telemetry_device opens telemetry on dev-telem at 115200 and records flash vs telemetry ports.
+    const auto run_res = call({{"cmd", "new_run"},
+                               {"project", proj_id},
+                               {"device", "dev-flash"},
+                               {"name", "separate-telem"},
+                               {"settings",
+                                {{"telemetry_transport", "uart1"},
+                                 {"telemetry_baud", 115200},
+                                 {"telemetry_tx_pin", 17},
+                                 {"telemetry_rx_pin", 16},
+                                 {"telemetry_device", "dev-telem"}}}});
+    assert(run_res["ok"] == true);
+    const auto& run = run_res["result"]["run"];
+    assert(run["port"] == "fake-flash" && run["device_id"] == "dev-flash");
+    assert(run["telemetry_port"] == "fake-telem" && run["telemetry_device_id"] == "dev-telem");
+    {
+        std::scoped_lock lk(mu);
+        assert(!opened.empty() && opened.back() == std::make_pair(std::string("dev-telem"), 115200u));
+    }
+
+    // Stop run and verify remember_settings kept target telemetry settings but cleared telemetry_device.
+    assert(call({{"cmd", "stop"}})["ok"] == true);
+    const auto projs = call({{"cmd", "projects"}});
+    assert(projs["ok"] == true && projs["result"].size() == 1);
+    const auto& last = projs["result"][0]["last_settings"];
+    assert(last["telemetry_transport"] == "uart1");
+    assert(last["telemetry_baud"] == 115200);
+    assert(last["telemetry_tx_pin"] == 17);
+    assert(last["telemetry_rx_pin"] == 16);
+    assert(last["telemetry_device"] == "");
+#endif
+
+    // Attach passes settings.telemetry_baud.
+    const auto att = call({{"cmd", "attach"},
+                           {"device", "dev-telem"},
+                           {"name", "attach-custom-baud"},
+                           {"settings", {{"telemetry_baud", 460800}}}});
+    assert(att["ok"] == true);
+    {
+        std::scoped_lock lk(mu);
+        assert(!opened.empty() && opened.back() == std::make_pair(std::string("dev-telem"), 460800u));
+    }
+    assert(call({{"cmd", "stop"}})["ok"] == true);
+
+    in_buf.close();
+    server.join();
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -296,5 +518,7 @@ int main() {
     a_plan_writes_nothing();
     settings_survive_json();
     target_cfg_validation_and_probe_plan();
+    telemetry_settings_and_plan();
+    serve_separate_telemetry_device_and_baud();
     std::puts("settings ok");
 }

@@ -161,6 +161,87 @@ std::string sdkconfig_idf_target(const fs::path& project_dir, std::string_view e
     return {};
 }
 
+std::string infer_esp32_chip_from_text(std::string_view raw) {
+    const std::string lower = lower_ascii(raw);
+    if (lower.empty()) return {};
+    if (lower == "arduino_nano_esp32") return "esp32s3";
+
+    constexpr std::pair<std::string_view, const char*> kSubstrs[] = {
+        {"esp32s3", "esp32s3"}, {"esp32-s3", "esp32s3"}, {"esp32_s3", "esp32s3"},
+        {"esp32s2", "esp32s2"}, {"esp32-s2", "esp32s2"}, {"esp32_s2", "esp32s2"},
+        {"esp32c6", "esp32c6"}, {"esp32-c6", "esp32c6"}, {"esp32_c6", "esp32c6"},
+        {"esp32c5", "esp32c5"}, {"esp32-c5", "esp32c5"}, {"esp32_c5", "esp32c5"},
+        {"esp32c3", "esp32c3"}, {"esp32-c3", "esp32c3"}, {"esp32_c3", "esp32c3"},
+        {"esp32c2", "esp32c2"}, {"esp32-c2", "esp32c2"}, {"esp32_c2", "esp32c2"},
+        {"esp32h2", "esp32h2"}, {"esp32-h2", "esp32h2"}, {"esp32_h2", "esp32h2"},
+        {"esp32p4", "esp32p4"}, {"esp32-p4", "esp32p4"}, {"esp32_p4", "esp32p4"},
+    };
+    for (const auto& [pat, chip] : kSubstrs) {
+        if (lower.find(pat) != std::string::npos) return chip;
+    }
+    for (const std::string_view tok : split_alnum_tokens(lower)) {
+        if (tok == "s3") return "esp32s3";
+        if (tok == "s2") return "esp32s2";
+        if (tok == "c6") return "esp32c6";
+        if (tok == "c5") return "esp32c5";
+        if (tok == "c3") return "esp32c3";
+        if (tok == "c2") return "esp32c2";
+        if (tok == "h2") return "esp32h2";
+        if (tok == "p4") return "esp32p4";
+    }
+    for (const std::string_view pat : {"esp32", "esp-wroom", "esp-wrover", "lolin32", "lolin_d32", "nodemcu-32s", "d1_mini32", "pico32"}) {
+        if (lower.find(pat) != std::string::npos) return "esp32";
+    }
+    return {};
+}
+
+std::string infer_esp32_chip(const ProjectInfo& project, const std::string& env) {
+    const std::string effective_env = env.empty() ? project.default_env : env;
+    if (const auto mcu = project.mcus.find(effective_env); mcu != project.mcus.end()) {
+        if (auto c = infer_esp32_chip_from_text(mcu->second); !c.empty()) return c;
+    }
+    if (const auto board = project.boards.find(effective_env); board != project.boards.end()) {
+        if (auto c = infer_esp32_chip_from_text(board->second); !c.empty()) return c;
+    }
+    if (const auto idf_target = sdkconfig_idf_target(project.dir, effective_env); !idf_target.empty()) {
+        if (auto c = infer_esp32_chip_from_text(idf_target); !c.empty()) return c;
+    }
+    if (!effective_env.empty()) {
+        if (auto c = infer_esp32_chip_from_text(effective_env); !c.empty()) return c;
+    }
+    return {};
+}
+
+bool sdkconfig_is_y(std::string_view text, std::string_view key) {
+    const std::string needle = std::string(key) + "=y";
+    for (auto line : lines_of(text)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == needle) return true;
+    }
+    return false;
+}
+
+std::optional<std::string> sdkconfig_value(std::string_view text, std::string_view key) {
+    const std::string prefix = std::string(key) + "=";
+    for (auto line : lines_of(text)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.starts_with(prefix)) return line.substr(prefix.size());
+    }
+    return std::nullopt;
+}
+
+bool user_console_is_non_uart0(std::string_view user_sdkconfig) {
+    if (sdkconfig_is_y(user_sdkconfig, "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG")) return true;
+    if (sdkconfig_is_y(user_sdkconfig, "CONFIG_ESP_CONSOLE_USB_CDC")) return true;
+    if (sdkconfig_is_y(user_sdkconfig, "CONFIG_ESP_CONSOLE_NONE")) return true;
+    if (sdkconfig_is_y(user_sdkconfig, "CONFIG_ESP_CONSOLE_UART_CUSTOM")) {
+        if (const auto num = sdkconfig_value(user_sdkconfig, "CONFIG_ESP_CONSOLE_UART_NUM"); num && *num != "0") {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string_view esp32_rom_chip(Arch arch, const fs::path& firmware_elf) {
     const std::string lower = lower_ascii(os::to_utf8(firmware_elf));
     if (arch == Arch::Xtensa) {
@@ -275,10 +356,67 @@ public:
         return {};
     }
     [[nodiscard]] unsigned agent_baud() const override { return kEsp32AgentBaud; }
+    [[nodiscard]] std::vector<TelemetryTransportOption> telemetry_options() const override {
+        return {
+            {"uart0", "UART0 (default console)", true, true, 54},
+            {"uart1", "UART1", true, true, 54},
+            {"uart2", "UART2", true, true, 54},
+            {"usb_jtag", "USB-Serial-JTAG (built-in USB)", false, false, -1},
+        };
+    }
+    [[nodiscard]] std::string default_telemetry_transport() const override { return "uart0"; }
+    [[nodiscard]] std::string validate_telemetry(const RunSettings& settings, const ProjectInfo& project,
+                                                 const std::string& env, std::string& warning) const override {
+        warning.clear();
+        std::string err;
+        const auto norm = sanitize_telemetry_transport(settings.telemetry_transport, err);
+        if (!norm) return err;
+        const std::string transport = norm->empty() ? default_telemetry_transport() : *norm;
+        const bool is_uart = (transport == "uart0" || transport == "uart1" || transport == "uart2");
+        const bool is_usj = (transport == "usb_jtag");
+        if (!is_uart && !is_usj) {
+            return std::format("unsupported telemetry transport '{}' for ESP32 (expected uart0, uart1, uart2, or usb_jtag)",
+                               transport);
+        }
+        if (settings.telemetry_baud != 0 && !is_supported_baud(settings.telemetry_baud)) {
+            return std::format("unsupported telemetry baud rate: {}", settings.telemetry_baud);
+        }
+        if (settings.telemetry_tx_pin < -1 || settings.telemetry_rx_pin < -1) {
+            return "invalid telemetry GPIO pin: use -1 for default or a pin between 0 and 54";
+        }
+        if (is_usj) {
+            if (settings.telemetry_tx_pin >= 0 || settings.telemetry_rx_pin >= 0) {
+                return "USB-Serial-JTAG uses fixed USB pins and does not accept custom TX/RX GPIO pins";
+            }
+        } else {
+            if (settings.telemetry_tx_pin > 54) {
+                return "telemetry TX GPIO pin must be between 0 and 54 (or -1 for default)";
+            }
+            if (settings.telemetry_rx_pin > 54) {
+                return "telemetry RX GPIO pin must be between 0 and 54 (or -1 for default)";
+            }
+            if (settings.telemetry_tx_pin >= 0 && settings.telemetry_rx_pin >= 0 &&
+                settings.telemetry_tx_pin == settings.telemetry_rx_pin) {
+                return "telemetry TX and RX GPIO pins must be different";
+            }
+        }
+        const std::string chip = infer_esp32_chip(project, env);
+        if (transport == "uart2" && (chip == "esp32c3" || chip == "esp32s2" || chip == "esp32h2" || chip == "esp32c2")) {
+            return std::format("{} has only 2 UARTs (uart0 and uart1); uart2 is not available", chip);
+        }
+        if (is_usj && (chip == "esp32" || chip == "esp32s2")) {
+            return std::format("{} has no built-in USB-Serial-JTAG peripheral", chip);
+        }
+        if (transport == "uart1" && settings.telemetry_tx_pin < 0 && chip == "esp32") {
+            warning =
+                "On classic ESP32, UART1's default pins (GPIO 9/10) are wired to internal SPI flash; set explicit TX/RX GPIO pins.";
+        }
+        return {};
+    }
     [[nodiscard]] AgentCommands agent_commands(const ToolContext& tools, const ProjectInfo& project,
                                                const std::string& env, const std::string& port,
                                                const RunSettings& settings, bool write_files) const override {
-        if (write_files) write_agent_sdkconfig(project, env, tools.agent_root, settings.rate_hz, settings.check_memory);
+        if (write_files) write_agent_sdkconfig(project, env, tools.agent_root, settings);
         return {agent_command(tools.pio, project, env, port, tools.agent_root, false),
                 agent_command(tools.pio, project, env, port, tools.agent_root, true),
                 agent_elf(project, env)};
@@ -465,12 +603,12 @@ std::string merge_sdkconfig(std::string_view user, std::string_view agent) {
 }
 
 void write_agent_sdkconfig(const ProjectInfo& project, const std::string& env, const fs::path& agent_dir,
-                           unsigned rate_hz, bool check_memory) {
+                           const RunSettings& settings) {
     const auto p = agent_paths(project, env, agent_dir);
     auto agent_keys = slurp(p.files / "sdkconfig.agent");
     if (agent_keys.empty()) throw std::runtime_error("the agent files are missing from " + os::to_utf8(p.files));
     std::string memcheck_keys;
-    if (check_memory) {
+    if (settings.check_memory) {
         memcheck_keys = slurp(p.files / "sdkconfig.memcheck");
         if (memcheck_keys.empty()) throw std::runtime_error("the memcheck config is missing from " + os::to_utf8(p.files));
     }
@@ -480,19 +618,58 @@ void write_agent_sdkconfig(const ProjectInfo& project, const std::string& env, c
         fs::remove_all(p.out / "build", ec); // configured with other agent files: start clean (a few minutes, once per malgrind update)
         std::ofstream(p.out / "agent.stamp", std::ios::trunc) << stamp;
     }
+
+    const auto user_sdkconfig = slurp(project.dir / ("sdkconfig." + env));
+    std::string transport_err;
+    const auto norm_transport = sanitize_telemetry_transport(settings.telemetry_transport, transport_err);
+    const std::string transport = (norm_transport && !norm_transport->empty()) ? *norm_transport : "uart0";
+    const unsigned baud = settings.telemetry_baud != 0 ? settings.telemetry_baud : kEsp32AgentBaud;
+
+    // Transport and console keys are emitted dynamically so non-default transports never clobber the user's console.
+    if (transport == "usb_jtag") {
+        agent_keys += "\nCONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG=y\n";
+        agent_keys += "# CONFIG_MALGRIND_TRANSPORT_UART is not set\n";
+        if (!sdkconfig_is_y(user_sdkconfig, "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG")) {
+            agent_keys += "CONFIG_ESP_CONSOLE_SECONDARY_NONE=y\n";
+            agent_keys += "# CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG is not set\n";
+        }
+    } else {
+        const int uart_num = (transport == "uart1") ? 1 : (transport == "uart2") ? 2 : 0;
+        if (uart_num == 0 && !user_console_is_non_uart0(user_sdkconfig)) {
+            agent_keys += "\n# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set\n";
+            agent_keys += "CONFIG_ESP_CONSOLE_UART_CUSTOM=y\n";
+            agent_keys += "CONFIG_ESP_CONSOLE_UART_NUM=0\n";
+            agent_keys += "CONFIG_ESP_CONSOLE_UART_BAUDRATE=" + std::to_string(baud) + "\n";
+        }
+        agent_keys += "\nCONFIG_MALGRIND_TRANSPORT_UART=y\n";
+        agent_keys += "# CONFIG_MALGRIND_TRANSPORT_USB_SERIAL_JTAG is not set\n";
+        agent_keys += "CONFIG_MALGRIND_UART_NUM=" + std::to_string(uart_num) + "\n";
+        agent_keys += "CONFIG_MALGRIND_UART_BAUD=" + std::to_string(baud) + "\n";
+        agent_keys += "CONFIG_MALGRIND_UART_TX_GPIO=" + std::to_string(settings.telemetry_tx_pin) + "\n";
+        agent_keys += "CONFIG_MALGRIND_UART_RX_GPIO=" + std::to_string(settings.telemetry_rx_pin) + "\n";
+    }
+
     // The rate and memcheck options travel as sdkconfig keys, not as environment variables: IDF reconfigures and
     // recompiles the agent when the sdkconfig changes, but would keep a stale object when only an environment variable does.
-    if (rate_hz != 0) agent_keys += "\nCONFIG_MALGRIND_RATE_HZ=" + std::to_string(rate_hz) + "\n";
-    if (check_memory) {
+    if (settings.rate_hz != 0) agent_keys += "\nCONFIG_MALGRIND_RATE_HZ=" + std::to_string(settings.rate_hz) + "\n";
+    if (settings.check_memory) {
         agent_keys += "\n" + memcheck_keys + "\nCONFIG_MALGRIND_MEMCHECK=y\n";
     } else {
         agent_keys += "\n# CONFIG_MALGRIND_MEMCHECK is not set\n";
     }
     fs::create_directories(p.out);
     // an unchanged file keeps its time stamp: a newer sdkconfig makes ESP-IDF reconfigure and rebuild everything
-    const auto merged = merge_sdkconfig(slurp(project.dir / ("sdkconfig." + env)), agent_keys);
+    const auto merged = merge_sdkconfig(user_sdkconfig, agent_keys);
     if (slurp(p.sdkconfig) != merged) std::ofstream(p.sdkconfig, std::ios::trunc) << merged;
     if (!fs::exists(p.sdkconfig)) throw std::runtime_error("cannot write " + os::to_utf8(p.sdkconfig));
+}
+
+void write_agent_sdkconfig(const ProjectInfo& project, const std::string& env, const fs::path& agent_dir,
+                           unsigned rate_hz, bool check_memory) {
+    RunSettings s;
+    s.rate_hz = rate_hz;
+    s.check_memory = check_memory;
+    write_agent_sdkconfig(project, env, agent_dir, s);
 }
 
 Invocation agent_command(const fs::path& pio, const ProjectInfo& project, const std::string& env, const std::string& port,

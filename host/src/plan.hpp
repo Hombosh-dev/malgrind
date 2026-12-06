@@ -30,6 +30,8 @@ struct Plan {
     std::string env;                   // the PlatformIO environment the plan builds (the setting, else the detected one)
     unsigned rate_hz = 0;              // 0: the agent's default; written into the build config by write_plan_files
     bool check_memory = false;         // opt-in memcheck hooks; written into the build config by write_plan_files
+    RunSettings settings{};            // full settings carried to write_plan_files (rate, memcheck, telemetry)
+    std::string warning{};             // non-fatal warning (e.g. risky default pin selection)
 };
 
 // The detected commands, changed by `settings`: extra arguments appended to both, PLATFORMIO_BUILD_FLAGS in their environment,

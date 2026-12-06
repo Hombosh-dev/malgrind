@@ -3,16 +3,20 @@
   import { onMount, untrack } from 'svelte';
   import { defaultRunName } from '../lib/format';
   import {
+    baudProblem,
     changes,
     defaultRate,
     emptySettings,
+    gpioPinProblem,
     hasOverrides,
+    parsePin,
     parseRate,
     rateProblem,
+    supportedBauds,
     targetCfgProblem,
   } from '../lib/settings';
   import type { Sidecar } from '../lib/sidecar';
-  import type { ProbeTargetOption, ProjectMeta, RunPlan, RunSettings } from '../lib/types';
+  import type { Device, ProbeTargetOption, ProjectMeta, RunPlan, RunSettings } from '../lib/types';
 
   interface Props {
     sidecar: Sidecar;
@@ -20,11 +24,12 @@
     device: string;
     mode: 'attach' | 'new_run' | 'no_flash';
     boardLine: string; // "Silicon Labs CP210x | USB 3-3", for the sentence that names the board
+    serialDevices?: Device[];
     busy?: boolean;
     onStart(args: { projectName: string; runName: string; settings: RunSettings }): void;
     onCancel(): void;
   }
-  let { sidecar, project, device, mode, boardLine, busy = false, onStart, onCancel }: Props = $props();
+  let { sidecar, project, device, mode, boardLine, serialDevices = [], busy = false, onStart, onCancel }: Props = $props();
 
   // The panel is shown before every run: it starts from what the project used last time (else what was detected) and every
   // field can be changed. What it sends is stored with the run.
@@ -38,6 +43,11 @@
   let elf = $state('');
   let elfHint = $state('');
   let targetCfg = $state('');
+  let telemetryTransport = $state('');
+  let telemetryBaud = $state(0);
+  let telemetryTxPinText = $state('');
+  let telemetryRxPinText = $state('');
+  let telemetryDevice = $state('');
   let probeTargets = $state<ProbeTargetOption[]>([]);
   let probeRateHint = $state('');
   let probeNote = $state('');
@@ -60,6 +70,35 @@
   const rate = $derived(parseRate(rateText));
   const rateError = $derived(mode === 'new_run' ? rateProblem(rate) : null);
   const targetCfgError = $derived(mode === 'no_flash' ? targetCfgProblem(targetCfg) : null);
+  const telemetryOptions = $derived(plan?.telemetry_options ?? []);
+  const baudChoices = $derived(plan?.supported_bauds ?? [...supportedBauds]);
+  const selectedTransport = $derived(
+    telemetryOptions.find((opt) => opt.id === (telemetryTransport || plan?.detected.telemetry_transport || '')) ?? null
+  );
+  const txPin = $derived(parsePin(telemetryTxPinText));
+  const rxPin = $derived(parsePin(telemetryRxPinText));
+  const txPinError = $derived(
+    mode === 'new_run' && selectedTransport?.supports_pins ? gpioPinProblem(txPin, selectedTransport.max_gpio) : null
+  );
+  const rxPinError = $derived(
+    mode === 'new_run' && selectedTransport?.supports_pins ? gpioPinProblem(rxPin, selectedTransport.max_gpio) : null
+  );
+  const pinCollisionError = $derived(
+    mode === 'new_run' &&
+      selectedTransport?.supports_pins &&
+      !txPinError &&
+      !rxPinError &&
+      txPin >= 0 &&
+      rxPin >= 0 &&
+      txPin === rxPin
+      ? 'TX and RX pins must be different.'
+      : null
+  );
+  const baudError = $derived(
+    mode === 'attach' || (mode === 'new_run' && (selectedTransport?.supports_baud ?? true))
+      ? baudProblem(telemetryBaud, baudChoices)
+      : null
+  );
 
   const targetCfgSetting = $derived.by(() => {
     if (mode !== 'no_flash') return '';
@@ -78,6 +117,21 @@
     build_command: buildCommand,
     upload_command: uploadCommand,
     target_cfg: targetCfgSetting,
+    telemetry_transport:
+      mode === 'new_run' && telemetryTransport !== (plan?.detected.telemetry_transport ?? '') ? telemetryTransport : '',
+    telemetry_baud:
+      mode === 'attach'
+        ? telemetryBaud
+        : mode === 'new_run' && (selectedTransport?.supports_baud ?? true)
+          ? telemetryBaud === (plan?.detected.telemetry_baud ?? 0)
+            ? 0
+            : telemetryBaud
+          : 0,
+    telemetry_tx_pin:
+      mode === 'new_run' && selectedTransport?.supports_pins && !Number.isNaN(txPin) ? txPin : -1,
+    telemetry_rx_pin:
+      mode === 'new_run' && selectedTransport?.supports_pins && !Number.isNaN(rxPin) ? rxPin : -1,
+    telemetry_device: mode === 'new_run' ? telemetryDevice : '',
   });
 
   function fill(s: RunSettings, detected: RunSettings) {
@@ -86,6 +140,11 @@
     checkMemory = Boolean(s.check_memory ?? detected.check_memory);
     elf = s.elf;
     targetCfg = s.target_cfg || detected.target_cfg || '';
+    telemetryTransport = s.telemetry_transport || detected.telemetry_transport || '';
+    telemetryBaud = mode === 'attach' ? (s.telemetry_baud ?? 0) : (s.telemetry_baud || detected.telemetry_baud || 0);
+    telemetryTxPinText = s.telemetry_tx_pin !== undefined && s.telemetry_tx_pin >= 0 ? String(s.telemetry_tx_pin) : '';
+    telemetryRxPinText = s.telemetry_rx_pin !== undefined && s.telemetry_rx_pin >= 0 ? String(s.telemetry_rx_pin) : '';
+    telemetryDevice = s.telemetry_device ?? '';
     extraArgs = s.extra_args;
     buildFlags = s.build_flags;
     buildCommand = s.build_command;
@@ -158,6 +217,10 @@
       !busy &&
       !rateError &&
       !targetCfgError &&
+      !baudError &&
+      !txPinError &&
+      !rxPinError &&
+      !pinCollisionError &&
       !engineError &&
       runName.trim() !== '' &&
       projectName.trim() !== ''
@@ -203,6 +266,84 @@
           <input bind:value={rateText} inputmode="numeric" aria-label="Sampling rate" aria-invalid={!!rateError} />
           <span class="hint" class:bad={!!rateError}>{rateError ?? `detected: ${detectedRate}. About 1.5 % of a core per 1000 Hz.`}</span>
         </label>
+      {/if}
+
+      {#if mode === 'attach'}
+        <label>Baud rate
+          <select bind:value={telemetryBaud} aria-label="Attach baud rate">
+            <option value={0}>Auto (try default)</option>
+            {#each baudChoices as b}
+              <option value={b}>{b}</option>
+            {/each}
+          </select>
+          <span class="hint" class:bad={!!baudError}>{baudError ?? 'Choose a custom baud rate if the target agent uses a non-default speed.'}</span>
+        </label>
+      {/if}
+
+      {#if mode === 'new_run' && telemetryOptions.length > 0}
+        <label>Telemetry transport
+          <select bind:value={telemetryTransport} aria-label="Telemetry transport">
+            {#each telemetryOptions as opt (opt.id)}
+              <option value={opt.id}>{opt.label}</option>
+            {/each}
+          </select>
+          {#if plan.detected.telemetry_transport}
+            <span class="hint">detected: {plan.detected.telemetry_transport}</span>
+          {/if}
+        </label>
+
+        {#if selectedTransport?.supports_baud ?? true}
+          <label>Telemetry baud
+            <select bind:value={telemetryBaud} aria-label="Telemetry baud">
+              {#each baudChoices as b}
+                <option value={b}>{b}</option>
+              {/each}
+            </select>
+            <span class="hint" class:bad={!!baudError}>
+              {baudError ?? (plan.detected.telemetry_baud ? `detected: ${plan.detected.telemetry_baud}` : 'Serial speed for telemetry frames.')}
+            </span>
+          </label>
+        {/if}
+
+        {#if selectedTransport?.supports_pins}
+          <label>Telemetry TX GPIO
+            <input
+              bind:value={telemetryTxPinText}
+              inputmode="numeric"
+              placeholder="default"
+              aria-label="Telemetry TX GPIO"
+              aria-invalid={!!txPinError || !!pinCollisionError}
+            />
+            <span class="hint" class:bad={!!txPinError || !!pinCollisionError}>
+              {txPinError ?? pinCollisionError ?? `Leave blank for default (0..${selectedTransport.max_gpio}).`}
+            </span>
+          </label>
+
+          <label>Telemetry RX GPIO
+            <input
+              bind:value={telemetryRxPinText}
+              inputmode="numeric"
+              placeholder="default"
+              aria-label="Telemetry RX GPIO"
+              aria-invalid={!!rxPinError || !!pinCollisionError}
+            />
+            <span class="hint" class:bad={!!rxPinError || !!pinCollisionError}>
+              {rxPinError ?? pinCollisionError ?? `Leave blank for default (0..${selectedTransport.max_gpio}).`}
+            </span>
+          </label>
+        {/if}
+
+        {#if serialDevices.length > 0}
+          <label class="wide">Telemetry port
+            <select bind:value={telemetryDevice} aria-label="Telemetry port">
+              <option value="">Same as flash port</option>
+              {#each serialDevices as d (d.id)}
+                <option value={d.id}>{d.title || d.name} ({d.name})</option>
+              {/each}
+            </select>
+            <span class="hint">Pick a second serial adapter when flashing on one port and reading telemetry from another.</span>
+          </label>
+        {/if}
       {/if}
 
       {#if mode === 'no_flash'}

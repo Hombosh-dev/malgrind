@@ -9,6 +9,19 @@ export interface RunSettings {
   build_command: string; // replaces the detected build command line
   upload_command: string; // replaces the detected upload command line
   target_cfg?: string; // OpenOCD target/board config for debug probe runs
+  telemetry_transport?: string; // target telemetry transport id; empty: family default
+  telemetry_baud?: number; // telemetry serial baud rate; 0: family default
+  telemetry_tx_pin?: number; // telemetry TX GPIO pin; -1: default
+  telemetry_rx_pin?: number; // telemetry RX GPIO pin; -1: default
+  telemetry_device?: string; // host serial device id for telemetry; empty: same as flash device
+}
+
+export interface TelemetryTransportOption {
+  id: string;
+  label: string;
+  supports_baud: boolean;
+  supports_pins: boolean;
+  max_gpio: number;
 }
 
 export interface ProbeTargetOption {
@@ -56,6 +69,8 @@ export interface RunPlan {
   probe_rate_hint?: string;
   openocd?: OpenOcdStatus;
   probe_config?: ProbeConfig | null;
+  supported_bauds?: number[];
+  telemetry_options?: TelemetryTransportOption[];
   summary?: string;
   note?: string;
   error: string; // the field that does not hold up, in words
@@ -71,6 +86,8 @@ export interface RunMeta {
   env: string;
   port: string;
   device_id?: string;
+  telemetry_port?: string;
+  telemetry_device_id?: string;
   project_id: string; // the malgrind project this run belongs to; empty for runs made without one
   started: string; // ISO-8601 UTC
   arch: string | null;

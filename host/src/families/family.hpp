@@ -44,9 +44,18 @@ struct FamilyCaps {
 };
 
 struct ProbeTargetOption {
-    std::string cfg;                    // OpenOCD config path relative to scripts dir, e.g. "target/esp32s3.cfg"
-    std::string label;                  // Human-readable target label, e.g. "ESP32-S3"
+    std::string cfg;                    // OpenOCD config path relative to scripts dir, e.g. "target/<chip>.cfg"
+    std::string label;                  // Human-readable target label
     bool operator==(const ProbeTargetOption&) const = default;
+};
+
+struct TelemetryTransportOption {
+    std::string id;                     // transport identifier, e.g. "uart0", "usb_jtag"
+    std::string label;                  // human-readable label for the UI
+    bool supports_baud = true;          // false for fixed-rate transports (e.g. native USB)
+    bool supports_pins = false;         // true when TX/RX GPIO pins can be remapped
+    int max_gpio = -1;                  // maximum valid GPIO pin number when supports_pins is true
+    bool operator==(const TelemetryTransportOption&) const = default;
 };
 
 enum class ProbeSampleMode {
@@ -65,6 +74,27 @@ public:
     // "" when this family's agent can be built into env; else why not, in words for the methods report.
     [[nodiscard]] virtual std::string project_problem(const ProjectInfo& project, const std::string& env) const = 0;
     [[nodiscard]] virtual unsigned agent_baud() const = 0;
+    [[nodiscard]] virtual std::vector<TelemetryTransportOption> telemetry_options() const { return {}; }
+    [[nodiscard]] virtual std::string default_telemetry_transport() const { return {}; }
+    [[nodiscard]] virtual unsigned effective_baud(const RunSettings& settings) const {
+        return settings.telemetry_baud != 0 ? settings.telemetry_baud : agent_baud();
+    }
+    // "" when telemetry settings are valid for this family/project; else an error message. May populate `warning`.
+    [[nodiscard]] virtual std::string validate_telemetry(const RunSettings& settings, const ProjectInfo& project,
+                                                         const std::string& env, std::string& warning) const {
+        (void)project;
+        (void)env;
+        warning.clear();
+        std::string err;
+        if (!sanitize_telemetry_transport(settings.telemetry_transport, err)) return err;
+        if (settings.telemetry_baud != 0 && !is_supported_baud(settings.telemetry_baud)) {
+            return "unsupported telemetry baud rate";
+        }
+        if (settings.telemetry_tx_pin < -1 || settings.telemetry_rx_pin < -1) {
+            return "invalid telemetry pin: use -1 for default or a non-negative pin number";
+        }
+        return {};
+    }
     // write_files=false: a preview (make_plan); true: also writes <project>/.pio/malgrind/* the build needs.
     [[nodiscard]] virtual AgentCommands agent_commands(const ToolContext& tools, const ProjectInfo& project,
                                                        const std::string& env, const std::string& port,

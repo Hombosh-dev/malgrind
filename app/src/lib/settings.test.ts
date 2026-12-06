@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { changes, emptySettings, hasOverrides, parseRate, rateProblem, targetCfgProblem } from './settings';
+import {
+  baudProblem,
+  changes,
+  emptySettings,
+  gpioPinProblem,
+  hasOverrides,
+  parsePin,
+  parseRate,
+  rateProblem,
+  supportedBauds,
+  targetCfgProblem,
+} from './settings';
 
 describe('parseRate', () => {
   it('reads a whole number, and an empty field as "default"', () => {
@@ -69,5 +80,47 @@ describe('targetCfgProblem', () => {
     expect(targetCfgProblem('-c shutdown')).toContain('"-"');
     expect(targetCfgProblem('target/a.cfg\x1a')).toContain('control');
     expect(targetCfgProblem('target/a.cfg\n')).toContain('control');
+  });
+});
+
+describe('telemetry settings helpers', () => {
+  it('validates supported bauds and default 0', () => {
+    expect(supportedBauds).toContain(115200);
+    expect(supportedBauds).toContain(921600);
+    expect(baudProblem(0)).toBeNull();
+    expect(baudProblem(115200)).toBeNull();
+    expect(baudProblem(921600)).toBeNull();
+    expect(baudProblem(12345)).toContain('supported');
+    expect(baudProblem(NaN)).toContain('whole number');
+  });
+
+  it('parses and validates GPIO pins', () => {
+    expect(parsePin('')).toBe(-1);
+    expect(parsePin(' 17 ')).toBe(17);
+    expect(parsePin('abc')).toBeNaN();
+    expect(gpioPinProblem(-1, 54)).toBeNull();
+    expect(gpioPinProblem(0, 54)).toBeNull();
+    expect(gpioPinProblem(54, 54)).toBeNull();
+    expect(gpioPinProblem(55, 54)).toContain('0 and 54');
+    expect(gpioPinProblem(-2, 54)).toContain('0 and 54');
+    expect(gpioPinProblem(NaN, 54)).toContain('whole number');
+  });
+
+  it('tracks telemetry changes relative to detected values', () => {
+    const detected = { ...emptySettings(), telemetry_transport: 'uart0', telemetry_baud: 921600 };
+    expect(changes(emptySettings(), detected)).toEqual([]);
+    expect(
+      changes(
+        {
+          ...emptySettings(),
+          telemetry_transport: 'uart1',
+          telemetry_baud: 115200,
+          telemetry_tx_pin: 17,
+          telemetry_rx_pin: 16,
+          telemetry_device: 'usb-serial-2',
+        },
+        detected,
+      ),
+    ).toEqual(['telemetry transport', 'telemetry baud', 'telemetry pins', 'telemetry port']);
   });
 });

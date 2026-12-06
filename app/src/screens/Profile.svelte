@@ -140,6 +140,7 @@
   const methods = $derived(
     order.map((id) => chosen?.probe?.methods.find((m) => m.id === id) ?? { id, available: false, why: 'unknown' })
   );
+  const serialDevices = $derived(tiles.filter((t) => t.kind === 'serial'));
   const chosenLine = $derived(
     chosen
       ? chosen.kind === 'probe'
@@ -147,6 +148,12 @@
         : [chosen.title, boardDetail(chosen) || chosen.name].filter(Boolean).join(' | ')
       : ''
   );
+
+  function canOpen(device: Tile, method: Method): boolean {
+    if (canOpenMethod(device, device.probe, method)) return true;
+    // Allow opening Attach on an accessible, non-busy serial port so a custom baud rate can be chosen.
+    return method.id === 'attach' && device.kind === 'serial' && device.access.ok && !!device.probe && !device.probe.busy;
+  }
 
   function choose(tile: Tile) {
     chosen = tile;
@@ -157,7 +164,7 @@
 
   // Selecting a method opens the settings panel first (shown before every run, so a run can be made differently from the last one).
   function pick(method: Method) {
-    if (!chosen || !canOpenMethod(chosen, chosen.probe, method)) return;
+    if (!chosen || !canOpen(chosen, method)) return;
     error = '';
     setting = method.id;
   }
@@ -296,7 +303,7 @@
       <p class="muted">{chosenLine}</p>
       <div class="cards">
         {#each methods as m (m.id)}
-          {@const enabled = canOpenMethod(chosen, chosen.probe, m)}
+          {@const enabled = canOpen(chosen, m)}
           <button class="card" class:off={!enabled} class:picked={m.id === setting} disabled={!enabled} onclick={() => pick(m)}>
             <b>{labels[m.id].title}</b>
             <span class="muted text">{labels[m.id].text}</span>
@@ -312,6 +319,7 @@
             device={chosen.id}
             mode={setting}
             boardLine={chosenLine}
+            {serialDevices}
             busy={starting}
             onStart={start}
             onCancel={() => (setting = null)}

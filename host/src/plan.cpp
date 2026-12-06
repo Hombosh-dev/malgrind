@@ -106,8 +106,23 @@ Plan make_plan(const Prepared& p, const fs::path& agent_dir, const RunSettings& 
     if (!extra) throw std::runtime_error("extra arguments: a quote is left open");
 
     const Family* family = resolve_family(p, env);
+    std::string telemetry_warning;
+    if (const auto telemetry_err = family->validate_telemetry(s, p.project, env, telemetry_warning); !telemetry_err.empty()) {
+        throw std::runtime_error(telemetry_err);
+    }
     auto cmds = family->agent_commands(ToolContext{{}, p.pio, agent_dir}, p.project, env, p.port, s, false);
-    Plan plan{std::move(cmds.build), std::move(cmds.upload), std::move(cmds.elf), {}, {}, env, s.rate_hz, s.check_memory};
+    RunSettings effective_settings = s;
+    effective_settings.env = env;
+    Plan plan{std::move(cmds.build),
+              std::move(cmds.upload),
+              std::move(cmds.elf),
+              {},
+              {},
+              env,
+              s.rate_hz,
+              s.check_memory,
+              std::move(effective_settings),
+              std::move(telemetry_warning)};
     for (auto* inv : {&plan.build, &plan.upload}) {
         inv->argv.insert(inv->argv.end(), extra->begin(), extra->end());
         if (!s.build_flags.empty()) inv->env.push_back("PLATFORMIO_BUILD_FLAGS=" + s.build_flags);
@@ -121,7 +136,7 @@ Plan make_plan(const Prepared& p, const fs::path& agent_dir, const RunSettings& 
 
 void write_plan_files(const Prepared& p, const fs::path& agent_dir, const Plan& plan) {
     const Family* family = resolve_family(p, plan.env);
-    RunSettings s;
+    RunSettings s = plan.settings;
     s.env = plan.env;
     s.rate_hz = plan.rate_hz;
     s.check_memory = plan.check_memory;

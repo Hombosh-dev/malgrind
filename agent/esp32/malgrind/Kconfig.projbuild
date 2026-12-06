@@ -34,4 +34,48 @@ menu "malgrind agent"
             For the first scans, prints which word reached the newest 64-byte blocks (the block that holds it, or the
             part of .data/.bss), so a leak the scan misses can be explained.
 
+    choice MALGRIND_TRANSPORT
+        prompt "Telemetry transport"
+        default MALGRIND_TRANSPORT_UART
+        help
+            Where the agent sends its frames and reads host commands. malgrind sets this from its run settings.
+
+        config MALGRIND_TRANSPORT_UART
+            bool "UART"
+            help
+                A hardware UART (number, baud and pins below). When it is the console UART, ESP_LOG output shares it.
+
+        config MALGRIND_TRANSPORT_USB_SERIAL_JTAG
+            bool "USB-Serial-JTAG"
+            depends on SOC_USB_SERIAL_JTAG_SUPPORTED
+            help
+                The chip's built-in USB-Serial-JTAG port. Frames are dropped (never block) while no host is connected.
+    endchoice
+
+    config MALGRIND_UART_NUM
+        int "Telemetry UART number"
+        depends on MALGRIND_TRANSPORT_UART
+        range 0 2
+        default 0
+        help
+            UART used for telemetry. Must exist on the chip (UART2 only on chips with three UARTs).
+
+    config MALGRIND_UART_BAUD
+        int "Telemetry UART baud rate"
+        depends on MALGRIND_TRANSPORT_UART
+        range 9600 2000000
+        default 921600
+
+    config MALGRIND_UART_TX_GPIO
+        int "Telemetry UART TX GPIO (-1: keep the default pin)"
+        depends on MALGRIND_TRANSPORT_UART
+        range -1 54
+        default -1
+
+    config MALGRIND_UART_RX_GPIO
+        int "Telemetry UART RX GPIO (-1: keep the default pin)"
+        depends on MALGRIND_TRANSPORT_UART
+        range -1 54
+        default -1
+
 endmenu

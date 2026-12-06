@@ -3,7 +3,11 @@ import type { RunSettings } from './types';
 
 export const defaultRate = 997;
 
-// Settings that change nothing: every field empty or 0.
+export const supportedBauds = [
+  9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 1500000, 2000000,
+] as const;
+
+// Settings that change nothing: every field empty, 0, or -1 (for pins).
 export function emptySettings(): RunSettings {
   return {
     env: '',
@@ -15,7 +19,36 @@ export function emptySettings(): RunSettings {
     build_command: '',
     upload_command: '',
     target_cfg: '',
+    telemetry_transport: '',
+    telemetry_baud: 0,
+    telemetry_tx_pin: -1,
+    telemetry_rx_pin: -1,
+    telemetry_device: '',
   };
+}
+
+// A message when a serial baud rate is unsupported, else null. 0 means "use the default".
+export function baudProblem(baud: number, allowed: readonly number[] = supportedBauds): string | null {
+  if (Number.isNaN(baud) || !Number.isInteger(baud)) return 'The baud rate must be a whole number.';
+  if (baud !== 0 && !allowed.includes(baud)) return 'Choose a supported baud rate.';
+  return null;
+}
+
+// Parses a GPIO pin field: empty -> -1 (default), integer -> number, anything else -> NaN.
+export function parsePin(text: string): number {
+  const t = text.trim();
+  if (t === '') return -1;
+  return /^-?\d+$/.test(t) ? Number(t) : NaN;
+}
+
+// A message when a GPIO pin number is out of range, else null. -1 means "use the default".
+export function gpioPinProblem(pin: number, maxGpio: number): string | null {
+  if (Number.isNaN(pin) || !Number.isInteger(pin)) return 'GPIO pin must be a whole number (or blank for default).';
+  if (pin === -1) return null;
+  if (pin < 0 || (maxGpio >= 0 && pin > maxGpio)) {
+    return maxGpio >= 0 ? `GPIO pin must be between 0 and ${maxGpio}.` : 'GPIO pin must be non-negative.';
+  }
+  return null;
 }
 
 // A message when the OpenOCD target config path is invalid, else null. Mirrors sanitize_target_cfg (host/src/settings.cpp).
@@ -59,6 +92,18 @@ export function changes(s: RunSettings, detected: RunSettings): string[] {
     out.push('target config');
   }
   if (s.rate_hz && s.rate_hz !== (detected.rate_hz || defaultRate)) out.push('sampling rate');
+  if ((s.telemetry_transport ?? '') && s.telemetry_transport !== (detected.telemetry_transport ?? '')) {
+    out.push('telemetry transport');
+  }
+  if ((s.telemetry_baud ?? 0) && s.telemetry_baud !== (detected.telemetry_baud ?? 0)) {
+    out.push('telemetry baud');
+  }
+  if ((s.telemetry_tx_pin ?? -1) >= 0 || (s.telemetry_rx_pin ?? -1) >= 0) {
+    out.push('telemetry pins');
+  }
+  if ((s.telemetry_device ?? '').trim()) {
+    out.push('telemetry port');
+  }
   if (s.elf && s.elf !== detected.elf) out.push('firmware ELF');
   if (s.extra_args.trim()) out.push('extra arguments');
   if (s.build_flags.trim()) out.push('build flags');
