@@ -22,18 +22,13 @@ platforms_dir = os.path.abspath(
     os.environ.get("MALGRIND_PLATFORMS_DIR") or os.path.join(root_dir, "platforms")
 )
 
-# Clone the build environment so -std=gnu++20 and compact RAM defines apply ONLY to malgrind sources.
-malgrind_env = env.Clone()  # noqa: F821
-cxxflags = [f for f in malgrind_env.get("CXXFLAGS", []) if not str(f).startswith("-std=")]
-cxxflags.append("-std=gnu++20")
-malgrind_env.Replace(CXXFLAGS=cxxflags)
+# The agent's flags travel in a per-object CXXCOM override, not an env.Clone(): this pre: script runs
+# before the platform script picks the toolchain (CC/CXX, -mcpu, framework paths), so a clone would
+# compile for the host. The override only appends to the CXXCOM *template*, so $CXX/$CXXFLAGS/$CCFLAGS
+# still resolve at build time; -std=gnu++20 comes last and applies ONLY to malgrind sources.
+def quoted(path):
+    return '"%s"' % path.replace("\\", "/")
 
-malgrind_env.AppendUnique(
-    CPPPATH=[
-        os.path.join(core_dir, "include"),
-        os.path.join(platforms_dir, "cortexm", "include"),
-    ]
-)
 
 defines = [
     ("MALGRIND_MAX_CORES", "1"),
@@ -72,8 +67,6 @@ memcheck = os.environ.get("MALGRIND_MEMCHECK", "").strip() == "1"
 if memcheck:
     defines.append(("MALGRIND_MEMCHECK", "1"))
 
-malgrind_env.AppendUnique(CPPDEFINES=defines)
-
 sources = [
     ("core", os.path.join(core_dir, "src", "profiler.cpp")),
     ("core", os.path.join(core_dir, "src", "command.cpp")),
@@ -86,11 +79,16 @@ if memcheck:
         ("core", os.path.join(core_dir, "src", "leakscan.cpp")),
     ])
 
+agent_flags = ["-std=gnu++20"]
+agent_flags += ["-I" + quoted(d) for d in (os.path.join(core_dir, "include"), os.path.join(platforms_dir, "cortexm", "include"))]
+agent_flags += ["-D%s=%s" % d for d in defines]
+cxxcom = "$CXXCOM " + " ".join(agent_flags)
+
 objs = []
 for subdir, src_path in sources:
     obj_name = os.path.splitext(os.path.basename(src_path))[0] + ".o"
     obj_path = os.path.join("$BUILD_DIR", "malgrind", subdir, obj_name)
-    objs.append(malgrind_env.Object(obj_path, src_path))
+    objs.append(env.Object(obj_path, src_path, CXXCOM=cxxcom))  # noqa: F821
 
 env.Append(PIOBUILDFILES=objs)  # noqa: F821
 

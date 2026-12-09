@@ -57,6 +57,39 @@ struct CortexMConfig {
     bool (*in_isr)(void* ctx) = nullptr;
 };
 
+// ---- SysTick vector hook -----------------------------------------------------------------------------------
+//
+// `--wrap=<SysTick handler>` only redirects *undefined* references. Most Cortex-M startup files define the vector
+// table and a weak alias of the handler in the same object, so the table keeps pointing at the original handler
+// and the agent never runs. The hook therefore patches vector slot 15 itself (copying a flash-resident table into
+// RAM first) and reports which handler the agent trampoline must chain to afterwards.
+enum class SystickHookStatus : std::uint8_t {
+    Hooked,        // slot 15 now points at `wrap_fn`
+    AlreadyHooked, // slot 15 already pointed at `wrap_fn` (e.g. `--wrap` did work); nothing written
+    TableTooLarge, // flash table has more entries than the RAM copy can hold; nothing written
+    BadTable,      // RAM copy buffer misaligned for the table size (or no hardware); nothing written
+};
+
+// Memory/register access seams: raw volatile accesses on the target, fakes in host tests (addresses are 32-bit
+// target addresses, independent of the host pointer size).
+struct SystickHookEnv {
+    void* ctx = nullptr;
+    std::uint32_t (*read32)(void* ctx, std::uint32_t addr) = nullptr;
+    void (*write32)(void* ctx, std::uint32_t addr, std::uint32_t value) = nullptr;
+    std::uint16_t (*read16)(void* ctx, std::uint32_t addr) = nullptr;
+    void (*set_vtor)(void* ctx, std::uint32_t table_addr) = nullptr;
+    std::uint32_t vtor = 0;         // current SCB->VTOR
+    std::uint32_t irq_lines = 0;    // external interrupt lines (NVIC ICTR: 32 * (INTLINESNUM + 1))
+    std::uint32_t copy_addr = 0;    // RAM buffer for a copied table; aligned to pow2 >= 4 * entries, min 128 B
+    std::uint32_t copy_entries = 0; // capacity of that buffer, in 32-bit entries
+};
+
+// Installs `wrap_fn` into vector slot 15. `*next_out` receives the handler the trampoline must tail-call: the
+// previous slot owner (or `real_fn` when the slot already pointed at `wrap_fn`), replaced by `noop_fn` when that
+// handler is a core-locking default (`bkpt #0` / `b .`). Must run with interrupts masked.
+SystickHookStatus systick_hook_install(const SystickHookEnv& env, std::uint32_t wrap_fn, std::uint32_t noop_fn,
+                                       std::uint32_t real_fn, std::uint32_t* next_out) noexcept;
+
 } // namespace malgrind::platform
 
 using malgrind::platform::CortexMConfig;
@@ -78,6 +111,12 @@ void malgrind_cortexm_sample_isr(std::uint8_t core_id, const malgrind::platform:
 // Cooperative poll: reads RX commands, emits HELLO beacons, periodic heap stats,
 // and flushes buffered sample frames (250 ms).
 void malgrind_cortexm_poll() noexcept;
+
+// Target glue for `systick_hook_install`: reads SCB->VTOR / NVIC ICTR, supplies a static 512 B RAM table and
+// masks interrupts around the patch. Returns BadTable off-target.
+malgrind::platform::SystickHookStatus malgrind_cortexm_install_systick_hook(std::uint32_t wrap_fn, std::uint32_t noop_fn,
+                                                                            std::uint32_t real_fn,
+                                                                            std::uint32_t* next_out) noexcept;
 
 #ifdef MALGRIND_MEMCHECK
 void malgrind_cortexm_record_alloc(std::uintptr_t addr, std::size_t size, std::uint32_t ret_pc) noexcept;

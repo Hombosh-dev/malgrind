@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <queue>
 #include <utility>
 #include <variant>
@@ -850,6 +851,140 @@ void test_cortexm_memcheck_events_and_isr_gated_scan() {
 }
 #endif
 
+// ---- SysTick vector hook (shared by the RP2040 and STM32 agents) ---------------------------------------------
+
+struct FakeVectorMem {
+    std::map<std::uint32_t, std::uint32_t> words; // 32-bit target addresses, independent of the host pointer size
+    std::map<std::uint32_t, std::uint16_t> halves;
+    std::vector<std::uint32_t> writes;
+    std::vector<std::uint32_t> vtor_sets;
+
+    static std::uint32_t rd32(void* c, std::uint32_t a) { return static_cast<FakeVectorMem*>(c)->words[a]; }
+    static void wr32(void* c, std::uint32_t a, std::uint32_t v) {
+        auto* m = static_cast<FakeVectorMem*>(c);
+        m->words[a] = v;
+        m->writes.push_back(a);
+    }
+    static std::uint16_t rd16(void* c, std::uint32_t a) { return static_cast<FakeVectorMem*>(c)->halves[a]; }
+    static void set_vtor(void* c, std::uint32_t v) { static_cast<FakeVectorMem*>(c)->vtor_sets.push_back(v); }
+
+    // A vector table at `base` whose entry i holds 0x08001001 + 0x100 * i (distinct, Thumb bit set).
+    void make_table(std::uint32_t base, std::uint32_t entries) {
+        for (std::uint32_t i = 0; i < entries; ++i) words[base + 4u * i] = 0x08001001u + 0x100u * i;
+    }
+
+    malgrind::platform::SystickHookEnv env(std::uint32_t vtor, std::uint32_t irq_lines, std::uint32_t copy_addr,
+                                           std::uint32_t copy_entries) {
+        malgrind::platform::SystickHookEnv e;
+        e.ctx = this;
+        e.read32 = &rd32;
+        e.write32 = &wr32;
+        e.read16 = &rd16;
+        e.set_vtor = &set_vtor;
+        e.vtor = vtor;
+        e.irq_lines = irq_lines;
+        e.copy_addr = copy_addr;
+        e.copy_entries = copy_entries;
+        return e;
+    }
+};
+
+constexpr std::uint32_t kWrapFn = 0x08009001u;
+constexpr std::uint32_t kNoopFn = 0x08009101u;
+constexpr std::uint32_t kRealFn = 0x08009201u;
+
+void test_systick_hook_copies_flash_table_and_chains() {
+    using malgrind::platform::SystickHookStatus;
+    FakeVectorMem m;
+    m.make_table(0x08000000u, 16 + 64);
+    m.halves[0x08001F00u] = 0x4770; // original SysTick handler is real code (`bx lr`)
+    m.words[0x08000000u + 15u * 4u] = 0x08001F01u;
+
+    std::uint32_t next = 0;
+    auto env = m.env(0x08000000u, 64, 0x20000200u, 128);
+    assert(malgrind::platform::systick_hook_install(env, kWrapFn, kNoopFn, kRealFn, &next) == SystickHookStatus::Hooked);
+
+    assert(next == 0x08001F01u);                                  // chain to the handler the table used to hold
+    assert(m.vtor_sets.size() == 1 && m.vtor_sets[0] == 0x20000200u);
+    assert(m.words[0x20000200u + 15u * 4u] == kWrapFn);           // slot 15 now points at the agent trampoline
+    for (std::uint32_t i = 0; i < 16 + 64; ++i) {                 // every other entry copied verbatim
+        if (i == 15) continue;
+        assert(m.words[0x20000200u + 4u * i] == m.words[0x08000000u + 4u * i]);
+    }
+    assert(m.words[0x08000000u + 15u * 4u] == 0x08001F01u);       // flash table untouched
+}
+
+void test_systick_hook_patches_ram_table_in_place() {
+    using malgrind::platform::SystickHookStatus;
+    FakeVectorMem m;
+    m.make_table(0x20000000u, 16 + 32);
+    m.halves[0x08001E00u] = 0x4770;
+    m.words[0x20000000u + 15u * 4u] = 0x08001E01u;
+
+    std::uint32_t next = 0;
+    auto env = m.env(0x20000000u, 32, 0x20000400u, 128);
+    assert(malgrind::platform::systick_hook_install(env, kWrapFn, kNoopFn, kRealFn, &next) == SystickHookStatus::Hooked);
+    assert(next == 0x08001E01u);
+    assert(m.vtor_sets.empty());                                  // already in RAM: VTOR stays put
+    assert(m.words[0x20000000u + 15u * 4u] == kWrapFn);
+    assert(m.writes.size() == 1);                                 // only slot 15 written
+}
+
+void test_systick_hook_replaces_dead_default_handlers_with_noop() {
+    using malgrind::platform::SystickHookStatus;
+    for (const std::uint16_t dead : {std::uint16_t{0xBE00}, std::uint16_t{0xE7FE}}) { // `bkpt #0`, `b .`
+        FakeVectorMem m;
+        m.make_table(0x20000000u, 16 + 32);
+        m.words[0x20000000u + 15u * 4u] = 0x100030D3u;
+        m.halves[0x100030D2u] = dead;
+        std::uint32_t next = 0;
+        auto env = m.env(0x20000000u, 32, 0x20000400u, 128);
+        assert(malgrind::platform::systick_hook_install(env, kWrapFn, kNoopFn, kRealFn, &next) ==
+               SystickHookStatus::Hooked);
+        assert(next == kNoopFn);                                  // never chain into a handler that locks the core
+    }
+}
+
+void test_systick_hook_is_idempotent_and_chains_to_real_when_wrap_already_won() {
+    using malgrind::platform::SystickHookStatus;
+    FakeVectorMem m;
+    m.make_table(0x20000000u, 16 + 32);
+    m.words[0x20000000u + 15u * 4u] = kWrapFn;                    // --wrap already redirected the slot
+    m.halves[kRealFn & ~1u] = 0x4770;
+    std::uint32_t next = 0;
+    auto env = m.env(0x20000000u, 32, 0x20000400u, 128);
+    assert(malgrind::platform::systick_hook_install(env, kWrapFn, kNoopFn, kRealFn, &next) ==
+           SystickHookStatus::AlreadyHooked);
+    assert(next == kRealFn);
+    assert(m.writes.empty() && m.vtor_sets.empty());
+
+    m.halves[kRealFn & ~1u] = 0xBE00;                             // original is the SDK default: still never chain to it
+    assert(malgrind::platform::systick_hook_install(env, kWrapFn, kNoopFn, kRealFn, &next) ==
+           SystickHookStatus::AlreadyHooked);
+    assert(next == kNoopFn);
+}
+
+void test_systick_hook_refuses_unsafe_tables() {
+    using malgrind::platform::SystickHookStatus;
+    {   // flash table larger than the RAM copy buffer
+        FakeVectorMem m;
+        m.make_table(0x08000000u, 16 + 240);
+        std::uint32_t next = 0;
+        auto env = m.env(0x08000000u, 240, 0x20000400u, 128);
+        assert(malgrind::platform::systick_hook_install(env, kWrapFn, kNoopFn, kRealFn, &next) ==
+               SystickHookStatus::TableTooLarge);
+        assert(m.writes.empty() && m.vtor_sets.empty());
+    }
+    {   // copy buffer not aligned to the table size (80 entries -> 512 B alignment)
+        FakeVectorMem m;
+        m.make_table(0x08000000u, 16 + 64);
+        std::uint32_t next = 0;
+        auto env = m.env(0x08000000u, 64, 0x20000100u, 128);
+        assert(malgrind::platform::systick_hook_install(env, kWrapFn, kNoopFn, kRealFn, &next) ==
+               SystickHookStatus::BadTable);
+        assert(m.writes.empty() && m.vtor_sets.empty());
+    }
+}
 } // namespace
 
 int main() {
@@ -865,6 +1000,11 @@ int main() {
     test_armv6m_and_set_cpu_hz_preserves_state();
     test_bresenham_decimation();
     test_heap_stats_analyses_mask_settle_and_scan();
+    test_systick_hook_copies_flash_table_and_chains();
+    test_systick_hook_patches_ram_table_in_place();
+    test_systick_hook_replaces_dead_default_handlers_with_noop();
+    test_systick_hook_is_idempotent_and_chains_to_real_when_wrap_already_won();
+    test_systick_hook_refuses_unsafe_tables();
     std::puts("cortexm ok");
 #endif
 }

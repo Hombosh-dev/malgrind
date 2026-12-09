@@ -4,8 +4,9 @@
 // because pre-main constructors execute before SystemClock_Config(), HAL_Init(), and peripheral setup.
 // SysTick_Handler is wrapped via `-Wl,--wrap=SysTick_Handler` so we extract the hardware-stacked
 // ExceptionFrame before any compiler prologue alters SP/LR and then tail-chain __real_SysTick_Handler.
-// If firmware relocates SCB->VTOR into SRAM (>= 0x20000000) at runtime, we also patch entry #15
-// (SysTick) in the RAM vector table and chain the previous handler cleanly.
+// `--wrap` alone cannot redirect the vector table (see malgrind_stm32_boot_hook), so a constructor patches vector
+// slot 15 via malgrind_cortexm_install_systick_hook(). If firmware later relocates SCB->VTOR into SRAM
+// (>= 0x20000000), we also patch entry #15 there and chain the previous handler cleanly.
 #include "malgrind/platform/cortexm.hpp"
 
 #include <atomic>
@@ -111,17 +112,20 @@ extern "C" {
 #endif
 
 #if defined(__arm__) || defined(__thumb__)
-extern "C" [[gnu::weak]] extern std::uint32_t SystemCoreClock;
-extern "C" [[gnu::weak]] extern char _end;
-extern "C" [[gnu::weak]] extern char _estack;
+extern "C" {
+[[gnu::weak]] extern std::uint32_t SystemCoreClock;
+[[gnu::weak]] extern char _end;
+[[gnu::weak]] extern char _estack;
 #ifdef MALGRIND_MEMCHECK
-extern "C" [[gnu::weak]] extern char _sdata;
-extern "C" [[gnu::weak]] extern char _edata;
-extern "C" [[gnu::weak]] extern char _sbss;
-extern "C" [[gnu::weak]] extern char _ebss;
+[[gnu::weak]] extern char _sdata;
+[[gnu::weak]] extern char _edata;
+[[gnu::weak]] extern char _sbss;
+[[gnu::weak]] extern char _ebss;
 #endif
-extern "C" void __wrap_SysTick_Handler() noexcept;
-extern "C" void __real_SysTick_Handler() noexcept;
+void __wrap_SysTick_Handler() noexcept;
+void __real_SysTick_Handler() noexcept;
+void malgrind_stm32_noop_systick() noexcept;
+}
 #endif
 
 namespace {
@@ -160,7 +164,9 @@ std::uint16_t g_tx_head = 0;
 std::uint16_t g_tx_tail = 0;
 
 #if defined(__arm__) || defined(__thumb__)
-extern "C" [[gnu::used]] std::uint32_t malgrind_stm32_next_systick = 0;
+extern "C" {
+[[gnu::used]] std::uint32_t malgrind_stm32_next_systick = 0;
+}
 std::uint32_t g_patched_vtor = 0;
 #endif
 
@@ -304,6 +310,19 @@ void maybe_patch_ram_vtor() noexcept {
     g_patched_vtor = vtor;
 #endif
 }
+
+#if defined(__arm__) || defined(__thumb__)
+// `--wrap=SysTick_Handler` does not reach the vector table (startup_*.S defines the table and a weak alias of the
+// handler in one object), so the vector slot is patched explicitly. This only touches the vector table: profiler
+// initialization stays lazy (first SysTick) because HAL_Init()/SystemClock_Config() have not run yet here.
+[[gnu::constructor, gnu::used]] void malgrind_stm32_boot_hook() noexcept {
+    (void)malgrind_cortexm_install_systick_hook(
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&__wrap_SysTick_Handler)),
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&malgrind_stm32_noop_systick)),
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&__real_SysTick_Handler)),
+        &malgrind_stm32_next_systick);
+}
+#endif
 
 std::size_t heap_stats_cb(void*, malgrind::HeapRegion* out, std::size_t max_n) noexcept {
 #if MALGRIND_STM32_HAS_MALLINFO
@@ -654,6 +673,10 @@ extern "C" [[gnu::naked, gnu::used]] void __wrap_SysTick_Handler() noexcept {
         ".word malgrind_stm32_next_systick\n"
         "5:\n"
         ".word __real_SysTick_Handler\n");
+}
+
+extern "C" [[gnu::naked, gnu::used]] void malgrind_stm32_noop_systick() noexcept {
+    __asm__ volatile("bx lr");
 }
 #endif
 

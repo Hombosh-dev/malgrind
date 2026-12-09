@@ -734,3 +734,108 @@ extern "C" void malgrind_cortexm_scratch_span(std::uintptr_t* begin, std::uintpt
     if (end != nullptr) *end = b + sizeof(g_mc);
 }
 #endif
+
+namespace malgrind::platform {
+
+namespace {
+
+constexpr std::uint32_t kSystickSlotOffset = 15u * 4u;
+constexpr std::uint32_t kSramLo = 0x20000000u;
+constexpr std::uint32_t kSramHi = 0x40000000u;
+constexpr std::uint32_t kMinTableAlign = 128u;
+constexpr std::uint16_t kInsnBkpt0 = 0xBE00u; // SDK default for unhandled exceptions: a lockup without a debugger
+constexpr std::uint16_t kInsnBranchSelf = 0xE7FEu; // `b .`
+
+bool handler_locks_core(const SystickHookEnv& env, std::uint32_t handler) noexcept {
+    const std::uint16_t first = env.read16(env.ctx, handler & ~1u);
+    return first == kInsnBkpt0 || first == kInsnBranchSelf;
+}
+
+} // namespace
+
+SystickHookStatus systick_hook_install(const SystickHookEnv& env, std::uint32_t wrap_fn, std::uint32_t noop_fn,
+                                       std::uint32_t real_fn, std::uint32_t* next_out) noexcept {
+    if (env.read32 == nullptr || env.write32 == nullptr || env.read16 == nullptr || env.set_vtor == nullptr ||
+        next_out == nullptr) {
+        return SystickHookStatus::BadTable;
+    }
+    const std::uint32_t wrap = wrap_fn | 1u;
+    const std::uint32_t entries = 16u + env.irq_lines;
+    const std::uint32_t prev = env.read32(env.ctx, env.vtor + kSystickSlotOffset);
+    const bool already = (prev | 1u) == wrap;
+
+    std::uint32_t chain = (already ? real_fn : prev) | 1u;
+    if (chain == 1u || handler_locks_core(env, chain)) chain = noop_fn | 1u;
+    *next_out = chain;
+    if (already) return SystickHookStatus::AlreadyHooked;
+
+    if (env.vtor >= kSramLo && env.vtor < kSramHi) { // writable table: patch the slot in place
+        env.write32(env.ctx, env.vtor + kSystickSlotOffset, wrap);
+        return SystickHookStatus::Hooked;
+    }
+
+    if (entries > env.copy_entries) return SystickHookStatus::TableTooLarge;
+    std::uint32_t align = kMinTableAlign;
+    while (align < entries * 4u) align <<= 1u;
+    if ((env.copy_addr & (align - 1u)) != 0u) return SystickHookStatus::BadTable;
+
+    for (std::uint32_t i = 0; i < entries; ++i) {
+        env.write32(env.ctx, env.copy_addr + 4u * i, env.read32(env.ctx, env.vtor + 4u * i));
+    }
+    env.write32(env.ctx, env.copy_addr + kSystickSlotOffset, wrap);
+    env.set_vtor(env.ctx, env.copy_addr);
+    return SystickHookStatus::Hooked;
+}
+
+} // namespace malgrind::platform
+
+#if defined(__arm__) || defined(__thumb__)
+
+namespace {
+
+constexpr std::uint32_t kScbVtor = 0xE000ED08u;
+constexpr std::uint32_t kNvicIctr = 0xE000E004u;
+
+// Covers STM32F1/F4 and RP2040 (<= 112 external lines); larger tables are refused, not truncated.
+alignas(512) std::uint32_t g_vtable_ram[128];
+
+std::uint32_t hw_read32(void*, std::uint32_t addr) { return *reinterpret_cast<const volatile std::uint32_t*>(addr); }
+void hw_write32(void*, std::uint32_t addr, std::uint32_t value) {
+    *reinterpret_cast<volatile std::uint32_t*>(addr) = value;
+}
+std::uint16_t hw_read16(void*, std::uint32_t addr) { return *reinterpret_cast<const volatile std::uint16_t*>(addr); }
+void hw_set_vtor(void*, std::uint32_t table_addr) {
+    *reinterpret_cast<volatile std::uint32_t*>(kScbVtor) = table_addr;
+    __asm__ volatile("dsb\n\tisb" ::: "memory");
+}
+
+} // namespace
+
+extern "C" malgrind::platform::SystickHookStatus malgrind_cortexm_install_systick_hook(
+    std::uint32_t wrap_fn, std::uint32_t noop_fn, std::uint32_t real_fn, std::uint32_t* next_out) noexcept {
+    malgrind::platform::SystickHookEnv env;
+    env.read32 = &hw_read32;
+    env.write32 = &hw_write32;
+    env.read16 = &hw_read16;
+    env.set_vtor = &hw_set_vtor;
+    env.vtor = hw_read32(nullptr, kScbVtor);
+    // ARMv6-M has no ICTR (reads 0), which also yields its fixed 32 lines.
+    env.irq_lines = 32u * ((hw_read32(nullptr, kNvicIctr) & 0xFu) + 1u);
+    env.copy_addr = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_vtable_ram));
+    env.copy_entries = sizeof(g_vtable_ram) / sizeof(g_vtable_ram[0]);
+
+    std::uint32_t primask = 0;
+    __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(primask)::"memory");
+    const auto status = malgrind::platform::systick_hook_install(env, wrap_fn, noop_fn, real_fn, next_out);
+    __asm__ volatile("msr primask, %0" ::"r"(primask) : "memory");
+    return status;
+}
+
+#else
+
+extern "C" malgrind::platform::SystickHookStatus malgrind_cortexm_install_systick_hook(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t*) noexcept {
+    return malgrind::platform::SystickHookStatus::BadTable;
+}
+
+#endif

@@ -1,10 +1,10 @@
 // Starts and drives the Cortex-M profiler agent on RP2040 without modifying user files.
 //
-// Hooks SysTick via both `-Wl,--wrap=isr_systick` and a `[[gnu::constructor]]` that:
-//   1. Chains the RAM exception table via `exception_set_exclusive_handler(SYSTICK_EXCEPTION, ...)`
-//      when `<hardware/exception.h>` is present (protecting against RAM-relocated vector tables where
-//      `--wrap=isr_systick` alone is bypassed).
-//   2. Enables SysTick at 1000 Hz if firmware/SDK leaves SysTick disabled at boot.
+// Hooks SysTick through a `[[gnu::constructor]]` that installs the trampoline in the (RAM) vector table via the shared
+// malgrind_cortexm_install_systick_hook() (`--wrap=isr_systick` alone is bypassed: the vector table and the weak default
+// handler live in one object), and `--wrap=exception_set_exclusive_handler`, which stops arduino-pico's main()/main1()
+// from hard-asserting on the already-hooked slot. Every tick re-asserts the 1000 Hz reload on its own core, because
+// arduino-pico's RP2040::begin() reprograms SysTick after the constructor, once per core.
 // Profiler initialization runs lazily on the first SysTick interrupt after clocks/USB are ready.
 #include "malgrind/platform/cortexm.hpp"
 
@@ -78,16 +78,21 @@ void malgrind_rp2040_poll() noexcept;
 }
 
 #if defined(__arm__) || defined(__thumb__)
-extern "C" [[gnu::weak]] extern std::uint32_t SystemCoreClock;
-extern "C" [[gnu::weak]] extern char __end__;
-extern "C" [[gnu::weak]] extern char __StackLimit;
+extern "C" {
+[[gnu::weak]] extern std::uint32_t SystemCoreClock;
+[[gnu::weak]] extern char __end__;
+[[gnu::weak]] extern char __StackLimit;
 #ifdef MALGRIND_MEMCHECK
-extern "C" [[gnu::weak]] extern char __data_start__;
-extern "C" [[gnu::weak]] extern char __bss_end__;
-extern "C" [[gnu::weak]] extern char __StackTop;
+[[gnu::weak]] extern char __data_start__;
+[[gnu::weak]] extern char __bss_end__;
+[[gnu::weak]] extern char __StackTop;
 #endif
-extern "C" void __wrap_isr_systick() noexcept;
-extern "C" void __real_isr_systick() noexcept;
+void __wrap_isr_systick() noexcept;
+void __real_isr_systick() noexcept;
+void malgrind_rp2040_noop_systick() noexcept;
+void __wrap_exception_set_exclusive_handler(int num, void (*handler)()) noexcept;
+void __real_exception_set_exclusive_handler(int num, void (*handler)()) noexcept;
+}
 #endif
 
 namespace {
@@ -121,7 +126,9 @@ std::uint16_t g_tx_head = 0;
 std::uint16_t g_tx_tail = 0;
 
 #if defined(__arm__) || defined(__thumb__)
-extern "C" [[gnu::used]] std::uint32_t malgrind_rp2040_next_systick = 0;
+extern "C" {
+[[gnu::used]] std::uint32_t malgrind_rp2040_next_systick = 0;
+}
 #endif
 
 #if MALGRIND_RP2040_USE_HW_UART
@@ -352,15 +359,35 @@ std::uint32_t detect_cpu_hz() noexcept {
 #endif
 }
 
-void ensure_systick_enabled(std::uint32_t cpu_hz) noexcept {
-#if defined(__arm__) || defined(__thumb__)
-    volatile std::uint32_t& csr = *reinterpret_cast<volatile std::uint32_t*>(kSysTickCsrAddr);
-    if ((csr & 1u) != 0u) return; // Already enabled by SDK/Arduino/RTOS.
+// 1 kHz SysTick reload for `cpu_hz`.
+std::uint32_t systick_reload_for(std::uint32_t cpu_hz) noexcept {
     const std::uint32_t hz = cpu_hz != 0u ? cpu_hz : kDefaultRp2040CpuHz;
     std::uint32_t reload = (hz / 1000u);
     if (reload > 0u) --reload;
     if (reload > 0x00FFFFFFu) reload = 0x00FFFFFFu;
-    *reinterpret_cast<volatile std::uint32_t*>(kSysTickRvrAddr) = reload;
+    return reload;
+}
+
+// arduino-pico's RP2040::begin() runs from main()/main1() (after our constructor, once per core) and reprograms
+// SysTick to a 24-bit free-running count. SysTick is per core, so every tick takes the 1 kHz reload back.
+// ponytail: rp2040.getCycleCount*() reads that count and is wrong while the agent runs; micros()/millis() use TIMER.
+void reassert_systick_rate(std::uint32_t cpu_hz) noexcept {
+#if defined(__arm__) || defined(__thumb__)
+    volatile std::uint32_t& rvr = *reinterpret_cast<volatile std::uint32_t*>(kSysTickRvrAddr);
+    const std::uint32_t reload = systick_reload_for(cpu_hz);
+    if (rvr == reload) return;
+    rvr = reload;
+    *reinterpret_cast<volatile std::uint32_t*>(kSysTickCvrAddr) = 0u;
+#else
+    (void)cpu_hz;
+#endif
+}
+
+void ensure_systick_enabled(std::uint32_t cpu_hz) noexcept {
+#if defined(__arm__) || defined(__thumb__)
+    volatile std::uint32_t& csr = *reinterpret_cast<volatile std::uint32_t*>(kSysTickCsrAddr);
+    if ((csr & 1u) != 0u) return; // Already enabled by SDK/Arduino/RTOS.
+    *reinterpret_cast<volatile std::uint32_t*>(kSysTickRvrAddr) = systick_reload_for(cpu_hz);
     *reinterpret_cast<volatile std::uint32_t*>(kSysTickCvrAddr) = 0u;
     csr = 0x7u; // CLKSOURCE | TICKINT | ENABLE
 #else
@@ -491,15 +518,15 @@ void maybe_coop_poll() noexcept {
 
 #if defined(__arm__) || defined(__thumb__)
 [[gnu::constructor, gnu::used]] void malgrind_rp2040_boot_hook() noexcept {
-#if MALGRIND_RP2040_HAS_EXCEPTION_API
-    const exception_handler_t prev = exception_get_vtable_handler(SYSTICK_EXCEPTION);
-    const std::uint32_t prev_addr = reinterpret_cast<std::uintptr_t>(prev);
-    const std::uint32_t wrap_addr = reinterpret_cast<std::uintptr_t>(&__wrap_isr_systick) | 1u;
-    if (prev_addr != 0u && (prev_addr | 1u) != wrap_addr) {
-        malgrind_rp2040_next_systick = prev_addr | 1u;
-    }
-    exception_set_exclusive_handler(SYSTICK_EXCEPTION, __wrap_isr_systick);
-#endif
+    // Not exception_set_exclusive_handler(): its hard_assert compares against `isr_systick` as seen by the SDK,
+    // which --wrap redirects to __wrap_isr_systick, so the check fails, the SDK panics (`bkpt`) and the core
+    // locks up before USB enumerates. The shared hook patches the SDK's RAM vector table directly, and chains to
+    // a plain return instead of the SDK's default `bkpt #0` isr_systick.
+    (void)malgrind_cortexm_install_systick_hook(
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&__wrap_isr_systick)),
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&malgrind_rp2040_noop_systick)),
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&__real_isr_systick)),
+        &malgrind_rp2040_next_systick);
     ensure_systick_enabled(detect_cpu_hz());
 }
 #endif
@@ -606,6 +633,7 @@ extern "C" [[gnu::used]] void malgrind_rp2040_on_systick(const ExceptionFrame* f
     (void)malgrind_agent_marker;
 #endif
 
+    reassert_systick_rate(detect_cpu_hz());
     const std::uint32_t core = current_core_id();
     if (core != 0u) {
         if (g_initialized.load(std::memory_order_acquire)) {
@@ -689,6 +717,19 @@ extern "C" [[gnu::naked, gnu::used]] void __wrap_isr_systick() noexcept {
         ".word malgrind_rp2040_next_systick\n"
         "5:\n"
         ".word __real_isr_systick\n");
+}
+
+extern "C" [[gnu::naked, gnu::used]] void malgrind_rp2040_noop_systick() noexcept {
+    __asm__ volatile("bx lr");
+}
+
+// arduino-pico's main()/main1() call exception_set_exclusive_handler(SYSTICK_EXCEPTION, ...) after our constructor
+// has put the agent in that slot; the SDK hard-asserts (panic -> bkpt -> HardFault) on a non-default handler.
+// Keep the agent in the slot and drop that one call (its handler only maintains the cycle-counter epoch).
+extern "C" [[gnu::used]] void __wrap_exception_set_exclusive_handler(int num, void (*handler)()) noexcept {
+    constexpr int kSysTickException = 15;
+    if (num == kSysTickException) return;
+    __real_exception_set_exclusive_handler(num, handler);
 }
 #endif
 
