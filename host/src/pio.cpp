@@ -21,7 +21,9 @@ namespace {
 
 // pio runs with `-d <project>`, which changes its directory: every path handed to it must be absolute.
 fs::path absolute_path(const fs::path& path) {
-    auto abs = fs::absolute(path).lexically_normal();
+    std::error_code ec;
+    auto abs = fs::absolute(path, ec).lexically_normal(); // the throwing overload fails on Windows for some paths
+    if (ec) abs = path.lexically_normal();
     if (abs.filename().empty() && abs != abs.root_path()) abs = abs.parent_path(); // "/a/b/" -> "/a/b"
     return abs;
 }
@@ -51,6 +53,10 @@ std::optional<fs::path> find_pio(const fs::path& home) {
 }
 
 std::optional<ProjectInfo> read_project(const fs::path& given, std::string& why) {
+    if (given.empty()) { // a project that is only being made (a GitHub clone under way) has no folder yet;
+        why = "the project folder is not ready yet"; // absolute("") throws on Windows ("syntax is incorrect")
+        return std::nullopt;
+    }
     const fs::path dir = absolute_path(given);
     std::ifstream in(dir / "platformio.ini");
     if (!in) {

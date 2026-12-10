@@ -63,6 +63,7 @@ void read_envs() {
     assert(read_project(dir, why)->default_env == "only");
 
     assert(!read_project(dir / "missing", why) && contains(why, "platformio.ini"));
+    assert(!read_project({}, why) && contains(why, "not ready")); // a project still being cloned has no folder
     write(dir / "empty/platformio.ini", "[platformio]\n");
     assert(!read_project(dir / "empty", why) && contains(why, "[env:"));
 
