@@ -1117,7 +1117,9 @@ void flusher_task(void*) {
 } // namespace
 
 #if defined(CONFIG_MALGRIND_MEMCHECK) && CONFIG_MALGRIND_MEMCHECK
-extern "C" void IRAM_ATTR esp_heap_trace_alloc_hook(void* ptr, size_t size, uint32_t /*caps*/) {
+// No IRAM_ATTR here: esp_heap_caps.h declares both hooks with HEAP_IRAM_ATTR (IRAM, or flash when the heap is placed
+// there), and a second section attribute on the definition is rejected (-Werror=attributes) by IDF 6.
+extern "C" void esp_heap_trace_alloc_hook(void* ptr, size_t size, uint32_t /*caps*/) {
     if (!ptr) return;
     unsigned core = 0;
     if (!hook_ready(kCapAllocs, core)) return;
@@ -1136,7 +1138,7 @@ extern "C" void IRAM_ATTR esp_heap_trace_alloc_hook(void* ptr, size_t size, uint
     portEXIT_CRITICAL(&g_event_mux);
 }
 
-extern "C" void IRAM_ATTR esp_heap_trace_free_hook(void* ptr) {
+extern "C" void esp_heap_trace_free_hook(void* ptr) {
     if (!ptr) return;
     unsigned core = 0;
     if (!hook_ready(kCapAllocs, core)) return;
