@@ -337,6 +337,19 @@ void esptool_command_line() {
     fs::remove_all(home);
 }
 
+// espressif32 9.x has tool-esptool (esptool 5 as a program), not tool-esptoolpy (a Python script).
+void esptool_program_package() {
+    ScopedEnv save_core("PLATFORMIO_CORE_DIR", std::nullopt);
+    ScopedEnv save_drive("SystemDrive", std::nullopt);
+    const auto home = fresh("malgrind_pio_esptool5");
+    const auto exe = home / ".platformio" / "packages" / "tool-esptool" / os::exe_name("esptool");
+    write(exe, "");
+    const auto inv = esptool(home / "pio", home, "COM3", 460800, {"flash_id"}); // no Python needed
+    assert(inv && inv->env.empty());
+    assert((inv->argv == std::vector<std::string>{os::to_utf8(exe), "--port", "COM3", "--baud", "460800", "flash_id"}));
+    fs::remove_all(home);
+}
+
 } // namespace
 
 int main() {
@@ -351,5 +364,6 @@ int main() {
     find_pio_fallback();
     run_lines_streams();
     esptool_command_line();
+    esptool_program_package();
     std::puts("pio ok");
 }

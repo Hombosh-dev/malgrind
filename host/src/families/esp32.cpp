@@ -697,25 +697,28 @@ fs::path agent_elf(const ProjectInfo& project, const std::string& env) {
 }
 
 std::optional<Invocation> esptool(const fs::path& pio, const fs::path& home, const std::string& port, unsigned baud, std::vector<std::string> args) {
-    fs::path script_path;
-    for (const auto& core : os::platformio_core_dirs(home)) {
-        const fs::path candidate = core / "packages" / "tool-esptoolpy" / "esptool.py";
-        if (std::error_code ec; fs::exists(candidate, ec)) {
-            script_path = candidate;
-            break;
+    const auto find_in_package = [&](const char* package, const std::string& file) -> fs::path {
+        std::vector<fs::path> packages_dirs;
+        for (const auto& core : os::platformio_core_dirs(home)) packages_dirs.push_back(core / "packages");
+        if (!home.empty()) packages_dirs.push_back(home / ".platformio" / "packages");
+        for (const auto& dir : packages_dirs) {
+            const fs::path candidate = dir / package / file;
+            if (std::error_code ec; fs::exists(candidate, ec)) return candidate;
         }
-    }
-    if (script_path.empty() && !home.empty()) {
-        const fs::path fallback = home / ".platformio" / "packages" / "tool-esptoolpy" / "esptool.py";
-        if (std::error_code ec; fs::exists(fallback, ec)) script_path = fallback;
-    }
-    if (script_path.empty()) return std::nullopt;
-    auto python_cmd = os::pio_python(home, pio);
-    if (!python_cmd) return std::nullopt;
+        return {};
+    };
     Invocation inv;
-    inv.argv = std::move(*python_cmd);
-    for (auto& a : std::vector<std::string>{os::to_utf8(script_path), "--port", port, "--baud", std::to_string(baud)})
-        inv.argv.push_back(std::move(a));
+    if (const auto script = find_in_package("tool-esptoolpy", "esptool.py"); !script.empty()) {
+        auto python_cmd = os::pio_python(home, pio);
+        if (!python_cmd) return std::nullopt;
+        inv.argv = std::move(*python_cmd);
+        inv.argv.push_back(os::to_utf8(script));
+    } else if (const auto exe = find_in_package("tool-esptool", os::exe_name("esptool")); !exe.empty()) {
+        inv.argv.push_back(os::to_utf8(exe)); // espressif32 9.x ships esptool 5 as a program, with no Python script
+    } else {
+        return std::nullopt;
+    }
+    for (auto& a : std::vector<std::string>{"--port", port, "--baud", std::to_string(baud)}) inv.argv.push_back(std::move(a));
     for (auto& a : args) inv.argv.push_back(std::move(a));
     return inv;
 }
