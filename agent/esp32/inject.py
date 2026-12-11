@@ -4,6 +4,7 @@
 #   MALGRIND_SDKCONFIG  sdkconfig the build reads and writes (the user's one plus sdkconfig.agent, in .pio/malgrind)
 Import("env")  # noqa: F821  (provided by SCons)
 import os
+import shlex
 
 board = env.BoardConfig()  # noqa: F821
 components = [os.environ["MALGRIND_AGENT_DIR"]]
@@ -11,5 +12,9 @@ components = [os.environ["MALGRIND_AGENT_DIR"]]
 src_dir, project_dir = env.subst("$PROJECT_SRC_DIR"), env.subst("$PROJECT_DIR")  # noqa: F821
 if src_dir != os.path.join(project_dir, "main"):
     components.append(src_dir)
-board.update("build.cmake_extra_args", "-DEXTRA_COMPONENT_DIRS=" + ";".join(components))
+# PlatformIO splits build.cmake_extra_args like a POSIX shell: that eats the backslashes of Windows paths
+# (C:\malgrind\agent-src -> C:malgrindagent-src) and cuts the value at a space (C:\Program Files).
+# Forward slashes are fine for CMake and Windows; shlex.quote keeps the value in one piece.
+dirs = ";".join(c.replace("\\", "/") for c in components)
+board.update("build.cmake_extra_args", shlex.quote("-DEXTRA_COMPONENT_DIRS=" + dirs))
 board.update("build.esp-idf.sdkconfig_path", os.environ["MALGRIND_SDKCONFIG"])
