@@ -837,7 +837,10 @@ private:
             if (!found) throw std::runtime_error(why);
             const auto info = read_project(*found, why);
             if (!info) throw std::runtime_error(why);
-            if (name.empty()) name = fs::absolute(chosen).lexically_normal().parent_path().empty() ? "project" : os::to_utf8(info->dir.filename());
+            if (name.empty()) {
+                std::error_code abs_ec;
+                name = fs::absolute(chosen, abs_ec).lexically_normal().parent_path().empty() ? "project" : os::to_utf8(info->dir.filename());
+            }
             // the user picked their own folder, so it is trusted; they are not asked again
             return project_json(projects_.create({.name = name, .origin = Origin::Folder, .dir = info->dir, .env = info->default_env, .trusted = true}));
         }

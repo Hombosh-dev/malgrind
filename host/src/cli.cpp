@@ -223,9 +223,9 @@ std::string today() {
 int watch(std::unique_ptr<ByteSource> source, const Device& dev, const Options& o, const ServeOptions& defaults,
           const fs::path& project, fs::path elf, const std::optional<Device>& telemetry_dev = std::nullopt,
           std::optional<RunSettings> settings = std::nullopt) {
-    RunStore store(o.get("data-dir").empty() ? defaults.data_dir : fs::path(o.get("data-dir")));
+    RunStore store(o.get("data-dir").empty() ? defaults.data_dir : os::from_utf8(o.get("data-dir")));
     const std::string port_label = dev.name.empty() ? dev.path : dev.name;
-    const auto name = o.get("name", (project.empty() ? port_label : project.filename().string()) + " " + today());
+    const auto name = o.get("name", (project.empty() ? port_label : os::to_utf8(project.filename())) + " " + today());
     const bool separate_telemetry = telemetry_dev && telemetry_dev->path != dev.path;
 
     std::shared_ptr<Session> session = Session::live(
@@ -258,7 +258,7 @@ int watch(std::unique_ptr<ByteSource> source, const Device& dev, const Options& 
     if (o.get("no-open").empty() && os::has_display()) os::open_url(url);
 
     while (!g_stop && session->live()) std::this_thread::sleep_for(100ms);
-    if (const auto folded = session->folded(); folded && !o.get("folded").empty()) std::ofstream(o.get("folded")) << *folded;
+    if (const auto folded = session->folded(); folded && !o.get("folded").empty()) std::ofstream(os::from_utf8(o.get("folded"))) << *folded;
     return 0;
 }
 
@@ -267,11 +267,11 @@ int attach(const Options& o, const ServeOptions& defaults) {
     if (!dev) return 2;
     const unsigned baud = parse_baud_option(o);
     // the old rule: look for the firmware in the current directory and firmware/*
-    const fs::path project = o.get("project").empty() ? fs::path(".") : fs::path(o.get("project"));
+    const fs::path project = o.get("project").empty() ? fs::path(".") : os::from_utf8(o.get("project"));
     auto source = (dev->id.empty() && !defaults.open_source)
         ? open_source(dev->path, baud)
         : open_device_source(*dev, defaults.open_source, baud);
-    return watch(std::move(source), *dev, o, defaults, project, o.get("elf"));
+    return watch(std::move(source), *dev, o, defaults, project, os::from_utf8(o.get("elf")));
 }
 
 int run_command(const Options& o, const ServeOptions& defaults) {
@@ -292,7 +292,7 @@ int run_command(const Options& o, const ServeOptions& defaults) {
         telemetry_dev = *resolved;
     }
 
-    fs::path dir = o.get("project");
+    fs::path dir = os::from_utf8(o.get("project"));
     if (dir.empty()) {
         std::string why;
         const auto found = find_project(".", why);
@@ -301,9 +301,9 @@ int run_command(const Options& o, const ServeOptions& defaults) {
             return 2;
         }
         dir = *found;
-        std::cerr << "project: " << dir.string() << " (auto-detected, --project chooses another)\n";
+        std::cerr << "project: " << os::to_utf8(dir) << " (auto-detected, --project chooses another)\n";
     }
-    const fs::path agent_dir = o.get("agent-dir").empty() ? defaults.agent_dir : fs::path(o.get("agent-dir"));
+    const fs::path agent_dir = o.get("agent-dir").empty() ? defaults.agent_dir : os::from_utf8(o.get("agent-dir"));
     const auto p = prepare_project(defaults.home, dir, o.get("env"), dev->path);
     const auto plan = make_plan(p, agent_dir, settings);
     if (!plan.warning.empty()) std::cerr << "warning: " << plan.warning << "\n";

@@ -30,7 +30,9 @@ namespace malgrind::host {
 namespace {
 
 fs::path absolute_path(const fs::path& path) {
-    auto abs = fs::absolute(path).lexically_normal();
+    std::error_code ec; // the throwing overload fails on Windows for some paths
+    auto abs = fs::absolute(path, ec).lexically_normal();
+    if (ec) abs = path.lexically_normal();
     if (abs.filename().empty() && abs != abs.root_path()) abs = abs.parent_path();
     return abs;
 }
