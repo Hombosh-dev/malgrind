@@ -28,3 +28,6 @@ app/dist/
 app/src-tauri/target/
 app/src-tauri/binaries/
 app/src-tauri/gen/
+
+# local tool state
+.superpowers/
