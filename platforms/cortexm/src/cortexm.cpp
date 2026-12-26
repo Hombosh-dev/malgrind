@@ -33,16 +33,41 @@ CortexMConfig g_cfg{};
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_sampling{false};
 std::atomic<std::uint32_t> g_analyses{0};
+std::atomic<bool> g_in_isr[malgrind::kMaxCores]{};
 std::uint16_t g_default_rate_hz = kDefaultRateHz;
 std::uint16_t g_tick_hz = kDefaultTickHz;
 std::uint32_t g_decim_acc[malgrind::kMaxCores]{};
 std::uint16_t g_hello_seq = 0;
 std::uint16_t g_heap_seq = 0;
 std::uint32_t g_flush_cycles = 0;
+std::uint32_t g_sampling_start_ms = 0;
 std::uint32_t g_last_flush_ms = 0;
 std::uint32_t g_last_hello_ms = 0;
 std::uint32_t g_last_heap_ms = 0;
 bool g_initial_hello_sent = false;
+
+void wait_sample_isrs() noexcept {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (g_profiler == nullptr) return;
+    const std::uint8_t ncores = g_profiler->info().num_cores;
+    const std::uint32_t t0_ms = g_cfg.millis != nullptr ? g_cfg.millis(g_cfg.ctx) : 0u;
+    constexpr std::uint32_t kMaxSpins = 8192u;
+    constexpr std::uint32_t kMaxWaitMs = 2u;
+    for (std::uint32_t spin = 0; spin < kMaxSpins; ++spin) {
+        bool busy = false;
+        for (std::uint8_t c = 0; c < ncores && c < malgrind::kMaxCores; ++c) {
+            if (g_in_isr[c].load(std::memory_order_acquire)) {
+                busy = true;
+                break;
+            }
+        }
+        if (!busy) return;
+        if (g_cfg.millis != nullptr &&
+            static_cast<std::uint32_t>(g_cfg.millis(g_cfg.ctx) - t0_ms) >= kMaxWaitMs) {
+            return;
+        }
+    }
+}
 
 #ifdef MALGRIND_MEMCHECK
 #ifndef MALGRIND_MAX_BLOCKS
@@ -50,6 +75,7 @@ bool g_initial_hello_sent = false;
 #endif
 
 constexpr std::uint32_t kScanMs = 5000;
+constexpr std::uint32_t kScanGapMs = 100;
 constexpr std::size_t kMaxBlocks = MALGRIND_MAX_BLOCKS;
 constexpr std::size_t kBlockTableCap = kMaxBlocks * 2u;
 constexpr std::size_t kMcAllocBatch = 16u;
@@ -66,7 +92,7 @@ struct BlockSlot {
     std::uintptr_t addr = 0;
     std::uint32_t size = 0;
     std::uint32_t ret_pc = 0;
-    std::uint8_t state = 0; // 0 = empty, 1 = occupied, 2 = tombstone
+    std::uint8_t state = 0; // 0 = empty, 1 = occupied
 };
 
 struct MemcheckState {
@@ -92,44 +118,44 @@ struct MemcheckState {
 
     void track_alloc(std::uintptr_t addr, std::uint32_t size, std::uint32_t ret_pc) noexcept {
         std::size_t idx = hash_addr(addr);
-        std::size_t first_tomb = kBlockTableCap;
         for (std::size_t probe = 0; probe < kBlockTableCap; ++probe) {
             BlockSlot& s = table[idx];
             if (s.state == 0u) {
                 if (live_count >= kMaxBlocks) return;
-                const std::size_t dst = first_tomb < kBlockTableCap ? first_tomb : idx;
-                table[dst] = BlockSlot{addr, size, ret_pc, 1u};
+                s = BlockSlot{addr, size, ret_pc, 1u};
                 ++live_count;
                 return;
             }
-            if (s.state == 1u && s.addr == addr) {
+            if (s.addr == addr) {
                 s.size = size;
                 s.ret_pc = ret_pc;
                 return;
             }
-            if (s.state == 2u && first_tomb == kBlockTableCap) {
-                first_tomb = idx;
-            }
             idx = (idx + 1u) & (kBlockTableCap - 1u);
-        }
-        if (first_tomb < kBlockTableCap && live_count < kMaxBlocks) {
-            table[first_tomb] = BlockSlot{addr, size, ret_pc, 1u};
-            ++live_count;
         }
     }
 
     void track_free(std::uintptr_t addr) noexcept {
+        constexpr std::size_t kMask = kBlockTableCap - 1u;
         std::size_t idx = hash_addr(addr);
         for (std::size_t probe = 0; probe < kBlockTableCap; ++probe) {
-            BlockSlot& s = table[idx];
-            if (s.state == 0u) return;
-            if (s.state == 1u && s.addr == addr) {
-                s.state = 2u;
-                s.addr = 0;
+            if (table[idx].state == 0u) return;
+            if (table[idx].addr == addr) {
                 if (live_count > 0u) --live_count;
+                std::size_t hole = idx;
+                std::size_t cur = (hole + 1u) & kMask;
+                while (table[cur].state != 0u) {
+                    const std::size_t home = hash_addr(table[cur].addr);
+                    if (((hole - home) & kMask) < ((cur - home) & kMask)) {
+                        table[hole] = table[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1u) & kMask;
+                }
+                table[hole] = BlockSlot{};
                 return;
             }
-            idx = (idx + 1u) & (kBlockTableCap - 1u);
+            idx = (idx + 1u) & kMask;
         }
     }
 };
@@ -138,9 +164,10 @@ MemcheckState g_mc{};
 std::uint16_t g_alloc_seq = 0;
 std::uint16_t g_error_seq = 0;
 std::uint16_t g_scan_seq = 0;
-std::uint32_t g_sampling_start_ms = 0;
 std::uint32_t g_last_scan_ms = 0;
 std::atomic<bool> g_scan_pending{false};
+bool g_scan_followup_pending = false;
+std::uint32_t g_scan_followup_at_ms = 0;
 
 inline std::uint32_t mc_lock() noexcept {
     return g_cfg.lock != nullptr ? g_cfg.lock(g_cfg.ctx) : 0u;
@@ -392,7 +419,8 @@ void send_heap(std::uint32_t now_ms) noexcept {
     if (n == 0u) return;
     const std::size_t clamped = n <= 4u ? n : 4u;
     std::uint8_t buf[128]{};
-    const std::size_t len = malgrind::encode_heap(buf, sizeof(buf), g_heap_seq++, now_ms, regions, clamped);
+    const std::uint32_t rel_ms = static_cast<std::uint32_t>(now_ms - g_sampling_start_ms);
+    const std::size_t len = malgrind::encode_heap(buf, sizeof(buf), g_heap_seq++, rel_ms, regions, clamped);
     if (len > 0u) g_cfg.write_bytes(g_cfg.ctx, buf, len);
 }
 
@@ -409,9 +437,7 @@ void flush_samples() noexcept {
             if (g_cfg.settle != nullptr) {
                 g_cfg.settle(g_cfg.ctx);
             } else {
-                // Single-core ISRs preempt and finish before poll() resumes; on dual-core targets,
-                // order the active buffer swap before reading the idle table.
-                std::atomic_thread_fence(std::memory_order_seq_cst);
+                wait_sample_isrs();
             }
         },
         g_flush_cycles);
@@ -428,6 +454,7 @@ void handle_command(const malgrind::Command& cmd) noexcept {
             const std::uint32_t caps = supported_caps();
             const std::uint32_t analyses = cmd.analyses != 0u ? (cmd.analyses & caps) : caps;
             g_sampling.store(false, std::memory_order_release);
+            wait_sample_isrs();
             g_profiler->clear();
             g_profiler->set_rate(rate);
             reset_decimators();
@@ -437,6 +464,7 @@ void handle_command(const malgrind::Command& cmd) noexcept {
                 g_cfg.on_state_change(g_cfg.ctx, true, rate);
             }
             const std::uint32_t now_ms = g_cfg.millis(g_cfg.ctx);
+            g_sampling_start_ms = now_ms;
             g_last_flush_ms = now_ms;
             g_last_heap_ms = now_ms;
 #ifdef MALGRIND_MEMCHECK
@@ -445,9 +473,9 @@ void handle_command(const malgrind::Command& cmd) noexcept {
                 g_mc.events.clear();
                 mc_unlock(tok);
             }
-            g_sampling_start_ms = now_ms;
             g_last_scan_ms = now_ms;
             g_scan_pending.store(false, std::memory_order_release);
+            g_scan_followup_pending = false;
 #endif
             g_sampling.store(true, std::memory_order_release);
             send_hello(true);
@@ -456,6 +484,7 @@ void handle_command(const malgrind::Command& cmd) noexcept {
         case malgrind::kCmdStop: {
             g_sampling.store(false, std::memory_order_release);
             g_analyses.store(0u, std::memory_order_release);
+            wait_sample_isrs();
             g_profiler->clear();
 #ifdef MALGRIND_MEMCHECK
             {
@@ -464,6 +493,7 @@ void handle_command(const malgrind::Command& cmd) noexcept {
                 mc_unlock(tok);
             }
             g_scan_pending.store(false, std::memory_order_release);
+            g_scan_followup_pending = false;
 #endif
             g_flush_cycles = 0;
             if (g_cfg.on_state_change != nullptr) {
@@ -500,6 +530,7 @@ extern "C" bool malgrind_cortexm_init(const CortexMConfig& cfg) noexcept {
 
     g_initialized.store(false, std::memory_order_release);
     g_sampling.store(false, std::memory_order_release);
+    wait_sample_isrs();
 
 #if (defined(__arm__) || defined(__thumb__)) && !defined(__ARM_ARCH_6M__) && !defined(__ARM_ARCH_8M_BASE__)
     if (cfg.has_dwt_cyccnt) {
@@ -539,6 +570,7 @@ extern "C" bool malgrind_cortexm_init(const CortexMConfig& cfg) noexcept {
     g_flush_cycles = 0;
     g_initial_hello_sent = false;
     const std::uint32_t now_ms = g_cfg.millis(g_cfg.ctx);
+    g_sampling_start_ms = now_ms;
     g_last_flush_ms = now_ms;
     g_last_heap_ms = now_ms;
     // Offset by kHelloMs so the first sleeping poll() emits a HELLO beacon immediately.
@@ -548,9 +580,9 @@ extern "C" bool malgrind_cortexm_init(const CortexMConfig& cfg) noexcept {
     g_alloc_seq = 0;
     g_error_seq = 0;
     g_scan_seq = 0;
-    g_sampling_start_ms = now_ms;
     g_last_scan_ms = now_ms;
     g_scan_pending.store(false, std::memory_order_release);
+    g_scan_followup_pending = false;
 #endif
 
     g_analyses.store(cfg.start_sampling ? supported_caps() : 0u, std::memory_order_release);
@@ -565,12 +597,29 @@ extern "C" void malgrind_cortexm_set_cpu_hz(std::uint32_t cpu_hz) noexcept {
     g_profiler->set_cpu_hz(cpu_hz);
 }
 
+extern "C" bool malgrind_cortexm_in_isr(std::uint8_t core_id) noexcept {
+    return core_id < malgrind::kMaxCores && g_in_isr[core_id].load(std::memory_order_acquire);
+}
+
 extern "C" void malgrind_cortexm_sample_isr(std::uint8_t core_id, const ExceptionFrame* frame) noexcept {
+    if (core_id >= malgrind::kMaxCores || frame == nullptr) return;
+    if (!g_initialized.load(std::memory_order_acquire)) return;
+
+    struct IsrScope {
+        std::uint8_t core;
+        explicit IsrScope(std::uint8_t c) noexcept : core(c) {
+            g_in_isr[core].store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        ~IsrScope() noexcept {
+            g_in_isr[core].store(false, std::memory_order_release);
+        }
+    } isr_scope(core_id);
+
     if (!g_initialized.load(std::memory_order_acquire)) return;
     if (!g_sampling.load(std::memory_order_acquire)) return;
     if ((g_analyses.load(std::memory_order_acquire) & malgrind::kCapSamples) == 0u) return;
-    if (frame == nullptr || g_profiler == nullptr) return;
-    if (core_id >= g_profiler->info().num_cores || core_id >= malgrind::kMaxCores) return;
+    if (g_profiler == nullptr || core_id >= g_profiler->info().num_cores) return;
 
     // Bresenham fractional decimation when requested rate_hz < timer tick_hz.
     const std::uint16_t rate_hz = g_profiler->rate_hz();
@@ -645,10 +694,20 @@ extern "C" void malgrind_cortexm_poll() noexcept {
         const bool is_isr = g_cfg.in_isr != nullptr && g_cfg.in_isr(g_cfg.ctx);
         if (!is_isr && g_cfg.collect_roots != nullptr && (analyses & malgrind::kCapAllocs) != 0u) {
             const bool requested = g_scan_pending.load(std::memory_order_acquire);
-            if (requested || static_cast<std::uint32_t>(now_ms - g_last_scan_ms) >= kScanMs) {
-                g_scan_pending.store(false, std::memory_order_release);
+            const bool followup_due =
+                g_scan_followup_pending && static_cast<std::int32_t>(now_ms - g_scan_followup_at_ms) >= 0;
+            const bool periodic_due = static_cast<std::uint32_t>(now_ms - g_last_scan_ms) >= kScanMs;
+            if (requested || followup_due || periodic_due) {
+                if (requested) g_scan_pending.store(false, std::memory_order_release);
                 run_cortexm_leak_scan(static_cast<std::uint32_t>(now_ms - g_sampling_start_ms));
-                g_last_scan_ms = g_cfg.millis(g_cfg.ctx);
+                const std::uint32_t after_ms = g_cfg.millis(g_cfg.ctx);
+                g_last_scan_ms = after_ms;
+                if (requested) {
+                    g_scan_followup_pending = true;
+                    g_scan_followup_at_ms = static_cast<std::uint32_t>(after_ms + kScanGapMs);
+                } else if (followup_due) {
+                    g_scan_followup_pending = false;
+                }
             }
         }
 #endif

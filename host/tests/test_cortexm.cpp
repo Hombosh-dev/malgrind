@@ -722,7 +722,8 @@ void test_heap_stats_analyses_mask_settle_and_scan() {
         const auto res = drain_tx(h);
         assert(res.frames.empty());
         assert(res.messages.size() == 1);
-        assert(std::holds_alternative<malgrind::host::HeapStats>(res.messages[0]));
+        const auto& heap = std::get<malgrind::host::HeapStats>(res.messages[0]);
+        assert(heap.t_ms == 1000); // relative to g_sampling_start_ms (1000), not absolute millis (2000)
     }
 
     // kCmdScan invokes on_scan callback.
@@ -730,6 +731,41 @@ void test_heap_stats_analyses_mask_settle_and_scan() {
     h.push_rx(malgrind::host::encode_command(malgrind::Command{malgrind::kCmdScan, 0, 0}));
     malgrind_cortexm_poll();
     assert(h.scan_calls == 1);
+
+    // Verify in_isr flag is set while malgrind_cortexm_sample_isr executes and cleared afterward.
+    {
+        struct InIsrProbe {
+            MockHarness base;
+            bool saw_core0_active = false;
+            bool saw_core1_active = false;
+        } probe;
+        CortexMConfig probe_cfg = cfg;
+        probe_cfg.num_cores = 2;
+        probe_cfg.ctx = &probe;
+        probe_cfg.write_bytes = [](void* ctx, const std::uint8_t* data, std::size_t len) {
+            mock_write(&static_cast<InIsrProbe*>(ctx)->base, data, len);
+        };
+        probe_cfg.read_bytes = [](void* ctx, std::uint8_t* dst, std::size_t cap) {
+            return mock_read(&static_cast<InIsrProbe*>(ctx)->base, dst, cap);
+        };
+        probe_cfg.cycle_counter = [](void* ctx) {
+            auto* p = static_cast<InIsrProbe*>(ctx);
+            p->saw_core0_active = p->saw_core0_active || malgrind_cortexm_in_isr(0);
+            p->saw_core1_active = p->saw_core1_active || malgrind_cortexm_in_isr(1);
+            return p->base.next_cycle();
+        };
+        probe_cfg.millis = [](void* ctx) { return static_cast<InIsrProbe*>(ctx)->base.now_ms; };
+        probe_cfg.on_state_change = nullptr;
+        probe_cfg.heap_stats = nullptr;
+        probe_cfg.settle = nullptr;
+        probe_cfg.on_scan = nullptr;
+        probe_cfg.start_sampling = true;
+        assert(malgrind_cortexm_init(probe_cfg));
+        assert(!malgrind_cortexm_in_isr(0) && !malgrind_cortexm_in_isr(1));
+        malgrind_cortexm_sample_isr(0, &f);
+        assert(probe.saw_core0_active && !probe.saw_core1_active);
+        assert(!malgrind_cortexm_in_isr(0) && !malgrind_cortexm_in_isr(1));
+    }
 }
 
 #ifdef MALGRIND_MEMCHECK
@@ -833,7 +869,7 @@ void test_cortexm_memcheck_events_and_isr_gated_scan() {
         for (const auto& msg : res.messages) {
             if (const auto* lp = std::get_if<malgrind::host::LeakScanPart>(&msg)) {
                 saw_leaks = true;
-                assert(lp->last && lp->blocks == 2 && lp->lost_total == 1 && lp->entries.size() == 1);
+                assert(lp->seq == 0 && lp->last && lp->blocks == 2 && lp->lost_total == 1 && lp->entries.size() == 1);
                 assert(lp->entries[0].cls == malgrind::kLeakDefinite);
             } else if (const auto* sm = std::get_if<malgrind::host::ScanMeta>(&msg)) {
                 saw_meta = true;
@@ -844,10 +880,120 @@ void test_cortexm_memcheck_events_and_isr_gated_scan() {
         assert(saw_leaks && saw_meta);
     }
 
+    // Non-blocking 100 ms follow-up scan scheduled by kCmdScan (1250 + 100 = 1350).
+    mh.base.now_ms = 1300;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(mh.base);
+        for (const auto& msg : res.messages) {
+            assert(!std::holds_alternative<malgrind::host::LeakScanPart>(msg));
+        }
+    }
+
+    // Still gated while in ISR at t = 1350.
+    mh.base.now_ms = 1350;
+    mh.in_isr = true;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(mh.base);
+        for (const auto& msg : res.messages) {
+            assert(!std::holds_alternative<malgrind::host::LeakScanPart>(msg));
+        }
+    }
+
+    // Leaving ISR emits the second scan (seq == 1), and no third scan follows at t = 1450.
+    mh.in_isr = false;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(mh.base);
+        bool saw_second = false;
+        for (const auto& msg : res.messages) {
+            if (const auto* lp = std::get_if<malgrind::host::LeakScanPart>(&msg)) {
+                saw_second = true;
+                assert(lp->seq == 1 && lp->last && lp->blocks == 2 && lp->lost_total == 1);
+            }
+        }
+        assert(saw_second);
+    }
+
+    mh.base.now_ms = 1450;
+    malgrind_cortexm_poll();
+    {
+        const auto res = drain_tx(mh.base);
+        for (const auto& msg : res.messages) {
+            assert(!std::holds_alternative<malgrind::host::LeakScanPart>(msg));
+        }
+    }
+
     // Verify scratch span helper returns non-empty span.
     std::uintptr_t sb = 0, se = 0;
     malgrind_cortexm_scratch_span(&sb, &se);
     assert(sb != 0 && se > sb);
+}
+
+void test_cortexm_memcheck_backward_shift_churn() {
+    struct ChurnHarness {
+        MockHarness base;
+        std::vector<std::uintptr_t> root_words;
+    } ch;
+    ch.base.now_ms = 0;
+
+    std::vector<std::vector<std::uintptr_t>> rooted(16, std::vector<std::uintptr_t>(4, 0));
+    std::vector<std::vector<std::uintptr_t>> leaked(16, std::vector<std::uintptr_t>(4, 0));
+    for (auto& b : rooted) ch.root_words.push_back(reinterpret_cast<std::uintptr_t>(b.data()));
+
+    CortexMConfig cfg{};
+    cfg.target_name = "stm32";
+    cfg.cpu_hz = 168'000'000;
+    cfg.rate_hz = 997;
+    cfg.start_sampling = true;
+    cfg.num_cores = 1;
+    cfg.has_dwt_cyccnt = true;
+    cfg.ctx = &ch;
+    cfg.write_bytes = [](void* ctx, const std::uint8_t* data, std::size_t len) {
+        mock_write(&static_cast<ChurnHarness*>(ctx)->base, data, len);
+    };
+    cfg.read_bytes = [](void* ctx, std::uint8_t* dst, std::size_t cap) {
+        return mock_read(&static_cast<ChurnHarness*>(ctx)->base, dst, cap);
+    };
+    cfg.millis = [](void* ctx) { return static_cast<ChurnHarness*>(ctx)->base.now_ms; };
+    cfg.collect_roots = [](void* ctx, malgrind::ScanRange* out, std::size_t max_n) -> std::size_t {
+        auto* h = static_cast<ChurnHarness*>(ctx);
+        if (max_n == 0 || h->root_words.empty()) return 0;
+        out[0] = {reinterpret_cast<std::uintptr_t>(h->root_words.data()),
+                  reinterpret_cast<std::uintptr_t>(h->root_words.data() + h->root_words.size())};
+        return 1;
+    };
+
+    assert(malgrind_cortexm_init(cfg));
+    for (auto& b : rooted) {
+        malgrind_cortexm_record_alloc(reinterpret_cast<std::uintptr_t>(b.data()), b.size() * sizeof(std::uintptr_t), 0x101u);
+    }
+    for (auto& b : leaked) {
+        malgrind_cortexm_record_alloc(reinterpret_cast<std::uintptr_t>(b.data()), b.size() * sizeof(std::uintptr_t), 0x201u);
+    }
+
+    // Churn > kBlockTableCap (512) distinct addresses including forced colliding slots (stride 512 * 8 = 4096).
+    for (std::uintptr_t i = 0; i < 640u; ++i) {
+        const std::uintptr_t a = 0x20000000u + i * 16u;
+        const std::uintptr_t b = 0x20000000u + i * 4096u; // collides in low hash bits
+        malgrind_cortexm_record_alloc(a, 16u, 0x301u);
+        malgrind_cortexm_record_alloc(b, 16u, 0x301u);
+        malgrind_cortexm_record_free(a);
+        malgrind_cortexm_record_free(b);
+    }
+
+    ch.base.push_rx(malgrind::host::encode_command(malgrind::Command{malgrind::kCmdScan, 0, 0}));
+    malgrind_cortexm_poll();
+    const auto res = drain_tx(ch.base);
+    bool saw_leaks = false;
+    for (const auto& msg : res.messages) {
+        if (const auto* lp = std::get_if<malgrind::host::LeakScanPart>(&msg)) {
+            saw_leaks = true;
+            assert(lp->last && lp->blocks == 32 && lp->lost_total == 16 && lp->entries.size() == 16);
+        }
+    }
+    assert(saw_leaks);
 }
 #endif
 
@@ -990,6 +1136,7 @@ void test_systick_hook_refuses_unsafe_tables() {
 int main() {
 #ifdef MALGRIND_MEMCHECK
     test_cortexm_memcheck_events_and_isr_gated_scan();
+    test_cortexm_memcheck_backward_shift_churn();
     std::puts("cortexm_memcheck ok");
 #else
     test_uninitialized_and_config_validation();

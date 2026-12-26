@@ -108,6 +108,9 @@ void malgrind_cortexm_set_cpu_hz(std::uint32_t cpu_hz) noexcept;
 // Safe no-op if uninitialized, sleeping/paused, or `frame == nullptr`.
 void malgrind_cortexm_sample_isr(std::uint8_t core_id, const malgrind::platform::ExceptionFrame* frame) noexcept;
 
+// True while `malgrind_cortexm_sample_isr` is executing on `core_id`.
+bool malgrind_cortexm_in_isr(std::uint8_t core_id) noexcept;
+
 // Cooperative poll: reads RX commands, emits HELLO beacons, periodic heap stats,
 // and flushes buffered sample frames (250 ms).
 void malgrind_cortexm_poll() noexcept;
@@ -129,6 +132,7 @@ void malgrind_cortexm_scratch_span(std::uintptr_t* begin, std::uintptr_t* end) n
 
 namespace malgrind::platform {
 
+using ::malgrind_cortexm_in_isr;
 using ::malgrind_cortexm_init;
 using ::malgrind_cortexm_poll;
 using ::malgrind_cortexm_sample_isr;

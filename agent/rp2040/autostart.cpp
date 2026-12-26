@@ -86,6 +86,8 @@ extern "C" {
 [[gnu::weak]] extern char __data_start__;
 [[gnu::weak]] extern char __bss_end__;
 [[gnu::weak]] extern char __StackTop;
+[[gnu::weak]] extern char __StackOneBottom;
+[[gnu::weak]] extern char __StackOneTop;
 #endif
 void __wrap_isr_systick() noexcept;
 void __real_isr_systick() noexcept;
@@ -124,6 +126,7 @@ std::uint32_t g_init_cpu_hz = 0;
 std::uint8_t g_tx_ring[kTxRingSize]{};
 std::uint16_t g_tx_head = 0;
 std::uint16_t g_tx_tail = 0;
+bool g_tx_draining = false;
 
 #if defined(__arm__) || defined(__thumb__)
 extern "C" {
@@ -236,48 +239,110 @@ std::size_t tx_ring_push(const std::uint8_t* data, std::size_t len) noexcept {
     return pushed;
 }
 
-void tx_ring_drain_nonblocking() noexcept {
+bool tx_ring_empty() noexcept {
     const std::uint32_t primask = irq_save();
-    if (g_tx_head == g_tx_tail) {
-        irq_restore(primask);
-        return;
+    const bool empty = (g_tx_head == g_tx_tail);
+    irq_restore(primask);
+    return empty;
+}
+
+std::size_t tx_ring_peek(std::uint8_t* out, std::size_t max_n) noexcept {
+    const std::uint32_t primask = irq_save();
+    std::uint16_t tail = g_tx_tail;
+    std::size_t n = 0;
+    while (n < max_n && g_tx_head != tail) {
+        out[n++] = g_tx_ring[tail];
+        tail = static_cast<std::uint16_t>((tail + 1u) & (kTxRingSize - 1u));
     }
+    irq_restore(primask);
+    return n;
+}
+
+void tx_ring_consume(std::size_t n) noexcept {
+    const std::uint32_t primask = irq_save();
+    while (n > 0u && g_tx_head != g_tx_tail) {
+        g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
+        --n;
+    }
+    irq_restore(primask);
+}
+
+#if MALGRIND_RP2040_USE_HW_UART
+std::size_t tx_ring_push_front(const std::uint8_t* data, std::size_t len) noexcept {
+    const std::uint32_t primask = irq_save();
+    const std::size_t used = static_cast<std::size_t>((g_tx_head - g_tx_tail) & (kTxRingSize - 1u));
+    const std::size_t avail = (kTxRingSize - 1u) - used;
+    const std::size_t take = len < avail ? len : avail;
+    for (std::size_t i = take; i > 0u; --i) {
+        g_tx_tail = static_cast<std::uint16_t>((g_tx_tail - 1u) & (kTxRingSize - 1u));
+        g_tx_ring[g_tx_tail] = data[i - 1u];
+    }
+    irq_restore(primask);
+    return take;
+}
+#endif
+
+struct TxDrainGuard {
+    bool active;
+    TxDrainGuard() noexcept {
+        const std::uint32_t primask = irq_save();
+        active = !g_tx_draining;
+        if (active) g_tx_draining = true;
+        irq_restore(primask);
+    }
+    ~TxDrainGuard() noexcept {
+        if (!active) return;
+        const std::uint32_t primask = irq_save();
+        g_tx_draining = false;
+        irq_restore(primask);
+    }
+};
+
+void tx_ring_drain_nonblocking() noexcept {
+    TxDrainGuard guard;
+    if (!guard.active || tx_ring_empty()) return;
 #if MALGRIND_RP2040_USE_HW_UART
     ensure_hw_uart_init();
     uart_inst_t* const u = selected_uart();
-    for (unsigned burst = 0; burst < 32u && g_tx_head != g_tx_tail; ++burst) {
+    for (unsigned burst = 0; burst < 32u; ++burst) {
         if (!uart_is_writable(u)) break;
-        const std::uint8_t b = g_tx_ring[g_tx_tail];
-        g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
+        std::uint8_t b = 0;
+        if (tx_ring_peek(&b, 1u) == 0u) break;
+        tx_ring_consume(1u);
         uart_putc_raw(u, static_cast<char>(b));
     }
 #elif defined(ARDUINO) && !defined(NO_SERIAL)
     if (Serial) {
-        int avail = Serial.availableForWrite();
-        while (avail > 0 && g_tx_head != g_tx_tail) {
-            const std::uint8_t b = g_tx_ring[g_tx_tail];
-            g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
-            Serial.write(b);
-            --avail;
+        const int avail = Serial.availableForWrite();
+        if (avail > 0) {
+            std::uint8_t batch[64]{};
+            const std::size_t want = static_cast<std::size_t>(avail) < sizeof(batch) ? static_cast<std::size_t>(avail)
+                                                                                     : sizeof(batch);
+            const std::size_t n = tx_ring_peek(batch, want);
+            if (n > 0u) {
+                const std::size_t written = Serial.write(batch, n);
+                tx_ring_consume(written);
+            }
         }
     }
 #elif defined(PICO_ON_DEVICE) && __has_include("pico/stdio.h")
     // In Pico SDK USB-CDC mode, only drain outside ISR so TinyUSB never deadlocks in SysTick.
     if (!in_isr_context()) {
 #if defined(LIB_PICO_STDIO_USB) && LIB_PICO_STDIO_USB && __has_include("pico/stdio_usb.h")
-        if (!stdio_usb_connected()) {
-            irq_restore(primask);
-            return;
-        }
+        if (!stdio_usb_connected()) return;
 #endif
-        while (g_tx_head != g_tx_tail) {
-            const std::uint8_t b = g_tx_ring[g_tx_tail];
-            g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
-            putchar_raw(static_cast<int>(b));
+        std::uint8_t batch[64]{};
+        for (std::size_t drained = 0; drained < kTxRingSize;) {
+            const std::size_t n = tx_ring_peek(batch, sizeof(batch));
+            if (n == 0u) break;
+            for (std::size_t i = 0; i < n; ++i) {
+                putchar_raw(static_cast<int>(batch[i]));
+            }
+            tx_ring_consume(n);
+            drained += n;
         }
     }
 #endif
-    irq_restore(primask);
 }
 
 std::size_t heap_stats_cb(void*, malgrind::HeapRegion* out, std::size_t max_n) noexcept {
@@ -410,6 +475,18 @@ bool init_agent(std::uint32_t cpu_hz) noexcept {
     cfg.cycle_counter = cycle_counter_cb;
     cfg.millis = millis_cb;
     cfg.on_state_change = nullptr;
+    cfg.settle = [](void*) noexcept {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const std::uint32_t t0_us = cycle_counter_cb(nullptr);
+        constexpr std::uint32_t kSettleTimeoutUs = 500u;
+        constexpr std::uint32_t kMaxSpins = 8192u;
+        for (std::uint32_t spin = 0; spin < kMaxSpins; ++spin) {
+            if (!malgrind_cortexm_in_isr(0u) && !malgrind_cortexm_in_isr(1u)) return;
+            if (static_cast<std::uint32_t>(cycle_counter_cb(nullptr) - t0_us) >= kSettleTimeoutUs) {
+                return;
+            }
+        }
+    };
     cfg.arch = malgrind::Arch::ArmV6M;
     cfg.tick_hz = 1000;
 #if MALGRIND_RP2040_HAS_MALLINFO
@@ -478,6 +555,11 @@ bool init_agent(std::uint32_t cpu_hz) noexcept {
             const std::uintptr_t top = reinterpret_cast<std::uintptr_t>(&__StackTop);
             if (top > sp && n < max_n) out[n++] = {sp, top};
         }
+        const std::uintptr_t s1_bot = reinterpret_cast<std::uintptr_t>(&__StackOneBottom);
+        const std::uintptr_t s1_top = reinterpret_cast<std::uintptr_t>(&__StackOneTop);
+        if (s1_bot != 0u && s1_top > s1_bot && n < max_n) {
+            out[n++] = {s1_bot, s1_top};
+        }
 #else
         (void)add_excluding;
 #endif
@@ -534,7 +616,7 @@ void maybe_coop_poll() noexcept {
 } // namespace
 
 extern "C" [[gnu::weak]] void malgrind_rp2040_write(const std::uint8_t* data, std::size_t len) {
-    if (data == nullptr || len == 0u) return;
+    if (data == nullptr || len == 0u || current_core_id() != 0u) return;
     if (in_isr_context()) {
         // Never block TinyUSB or UART inside SysTick ISR.
         tx_ring_drain_nonblocking();
@@ -543,25 +625,67 @@ extern "C" [[gnu::weak]] void malgrind_rp2040_write(const std::uint8_t* data, st
         return;
     }
 
-    tx_ring_drain_nonblocking();
+    TxDrainGuard guard;
+    if (!guard.active) {
+        tx_ring_push(data, len);
+        return;
+    }
 #if MALGRIND_RP2040_USE_HW_UART
     ensure_hw_uart_init();
     uart_inst_t* const u = selected_uart();
+    for (std::size_t drained = 0; drained < kTxRingSize; ++drained) {
+        if (!uart_is_writable(u)) break;
+        std::uint8_t b = 0;
+        if (tx_ring_peek(&b, 1u) == 0u) break;
+        tx_ring_consume(1u);
+        uart_putc_raw(u, static_cast<char>(b));
+    }
+    if (!tx_ring_empty()) {
+        tx_ring_push(data, len);
+        return;
+    }
     for (std::size_t i = 0; i < len; ++i) {
         if (!uart_is_writable(u)) {
-            tx_ring_push(data + i, len - i);
+            tx_ring_push_front(data + i, len - i); // keep remainder ahead of any ISR frame queued mid-loop
             break;
         }
         uart_putc_raw(u, static_cast<char>(data[i]));
     }
 #elif defined(ARDUINO) && !defined(NO_SERIAL)
     if (!Serial) return;
+    std::uint8_t batch[64]{};
+    for (std::size_t drained = 0; drained < kTxRingSize;) {
+        const std::size_t n = tx_ring_peek(batch, sizeof(batch));
+        if (n == 0u) break;
+        const std::size_t written = Serial.write(batch, n);
+        tx_ring_consume(written);
+        if (written == 0u) break;
+        drained += written;
+    }
+    if (!tx_ring_empty()) {
+        tx_ring_push(data, len);
+        return;
+    }
     Serial.write(data, len);
 #elif defined(PICO_ON_DEVICE)
 #if defined(LIB_PICO_STDIO_USB) && LIB_PICO_STDIO_USB && __has_include("pico/stdio_usb.h")
     if (!stdio_usb_connected()) return;
 #endif
 #if __has_include("pico/stdio.h")
+    std::uint8_t batch[64]{};
+    for (std::size_t drained = 0; drained < kTxRingSize;) {
+        const std::size_t n = tx_ring_peek(batch, sizeof(batch));
+        if (n == 0u) break;
+        for (std::size_t i = 0; i < n; ++i) {
+            putchar_raw(static_cast<int>(batch[i]));
+        }
+        tx_ring_consume(n);
+        drained += n;
+    }
+    if (!tx_ring_empty()) {
+        tx_ring_push(data, len);
+        return;
+    }
     for (std::size_t i = 0; i < len; ++i) {
         putchar_raw(static_cast<int>(data[i]));
     }
@@ -614,7 +738,7 @@ extern "C" [[gnu::weak]] std::size_t malgrind_rp2040_read(std::uint8_t* dst, std
 }
 
 extern "C" void malgrind_rp2040_poll() noexcept {
-    if (!g_initialized.load(std::memory_order_acquire)) return;
+    if (current_core_id() != 0u || !g_initialized.load(std::memory_order_acquire)) return;
     const std::uint32_t now_ms = g_tick_ms.load(std::memory_order_relaxed);
     g_last_main_poll_ms.store(now_ms, std::memory_order_relaxed);
     g_has_main_poll.store(true, std::memory_order_release);

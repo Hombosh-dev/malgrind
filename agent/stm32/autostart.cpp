@@ -162,6 +162,7 @@ std::uint32_t g_init_cpu_hz = 0;
 std::uint8_t g_tx_ring[kTxRingSize]{};
 std::uint16_t g_tx_head = 0;
 std::uint16_t g_tx_tail = 0;
+bool g_tx_draining = false;
 
 #if defined(__arm__) || defined(__thumb__)
 extern "C" {
@@ -242,6 +243,50 @@ std::size_t tx_ring_push(const std::uint8_t* data, std::size_t len) noexcept {
     return pushed;
 }
 
+bool tx_ring_empty() noexcept {
+    const std::uint32_t primask = irq_save();
+    const bool empty = (g_tx_head == g_tx_tail);
+    irq_restore(primask);
+    return empty;
+}
+
+std::size_t tx_ring_peek(std::uint8_t* out, std::size_t max_n) noexcept {
+    const std::uint32_t primask = irq_save();
+    std::uint16_t tail = g_tx_tail;
+    std::size_t n = 0;
+    while (n < max_n && g_tx_head != tail) {
+        out[n++] = g_tx_ring[tail];
+        tail = static_cast<std::uint16_t>((tail + 1u) & (kTxRingSize - 1u));
+    }
+    irq_restore(primask);
+    return n;
+}
+
+void tx_ring_consume(std::size_t n) noexcept {
+    const std::uint32_t primask = irq_save();
+    while (n > 0u && g_tx_head != g_tx_tail) {
+        g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
+        --n;
+    }
+    irq_restore(primask);
+}
+
+struct TxDrainGuard {
+    bool active;
+    TxDrainGuard() noexcept {
+        const std::uint32_t primask = irq_save();
+        active = !g_tx_draining;
+        if (active) g_tx_draining = true;
+        irq_restore(primask);
+    }
+    ~TxDrainGuard() noexcept {
+        if (!active) return;
+        const std::uint32_t primask = irq_save();
+        g_tx_draining = false;
+        irq_restore(primask);
+    }
+};
+
 #if defined(USE_HAL_DRIVER) && defined(HAL_UART_MODULE_ENABLED)
 template <class UartReg>
 inline void hal_uart_write_byte(UartReg* reg, std::uint8_t b) noexcept {
@@ -263,34 +308,35 @@ inline std::uint8_t hal_uart_read_byte(UartReg* reg) noexcept {
 #endif
 
 void tx_ring_drain_nonblocking() noexcept {
-    const std::uint32_t primask = irq_save();
-    if (g_tx_head == g_tx_tail) {
-        irq_restore(primask);
-        return;
-    }
+    TxDrainGuard guard;
+    if (!guard.active || tx_ring_empty()) return;
 #if defined(ARDUINO) && !defined(NO_SERIAL)
     if (MALGRIND_STM32_ARDUINO_SERIAL) {
-        int avail = MALGRIND_STM32_ARDUINO_SERIAL.availableForWrite();
-        while (avail > 0 && g_tx_head != g_tx_tail) {
-            const std::uint8_t b = g_tx_ring[g_tx_tail];
-            g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
-            MALGRIND_STM32_ARDUINO_SERIAL.write(b);
-            --avail;
+        const int avail = MALGRIND_STM32_ARDUINO_SERIAL.availableForWrite();
+        if (avail > 0) {
+            std::uint8_t batch[64]{};
+            const std::size_t want = static_cast<std::size_t>(avail) < sizeof(batch) ? static_cast<std::size_t>(avail)
+                                                                                     : sizeof(batch);
+            const std::size_t n = tx_ring_peek(batch, want);
+            if (n > 0u) {
+                const std::size_t written = MALGRIND_STM32_ARDUINO_SERIAL.write(batch, n);
+                tx_ring_consume(written);
+            }
         }
     }
 #elif defined(USE_HAL_DRIVER) && defined(HAL_UART_MODULE_ENABLED)
     UART_HandleTypeDef* const h = malgrind_stm32_uart();
     if (h != nullptr && h->Instance != nullptr && h->gState != HAL_UART_STATE_RESET) {
         // Bound register writes per drain so we never spin in ISR waiting on baud clock.
-        for (unsigned burst = 0; burst < 16u && g_tx_head != g_tx_tail; ++burst) {
+        for (unsigned burst = 0; burst < 16u; ++burst) {
             if (!__HAL_UART_GET_FLAG(h, UART_FLAG_TXE)) break;
-            const std::uint8_t b = g_tx_ring[g_tx_tail];
-            g_tx_tail = static_cast<std::uint16_t>((g_tx_tail + 1u) & (kTxRingSize - 1u));
+            std::uint8_t b = 0;
+            if (tx_ring_peek(&b, 1u) == 0u) break;
+            tx_ring_consume(1u);
             hal_uart_write_byte(h->Instance, b);
         }
     }
 #endif
-    irq_restore(primask);
 }
 
 void maybe_patch_ram_vtor() noexcept {
@@ -516,13 +562,49 @@ extern "C" [[gnu::weak]] void malgrind_stm32_write(const std::uint8_t* data, std
         return;
     }
 
-    tx_ring_drain_nonblocking();
+    TxDrainGuard guard;
+    if (!guard.active) {
+        tx_ring_push(data, len);
+        return;
+    }
 #if defined(ARDUINO) && !defined(NO_SERIAL)
     if (!MALGRIND_STM32_ARDUINO_SERIAL) return;
+    std::uint8_t batch[64]{};
+    for (std::size_t drained = 0; drained < kTxRingSize;) {
+        const std::size_t n = tx_ring_peek(batch, sizeof(batch));
+        if (n == 0u) break;
+        const std::size_t written = MALGRIND_STM32_ARDUINO_SERIAL.write(batch, n);
+        tx_ring_consume(written);
+        if (written == 0u) break;
+        drained += written;
+    }
+    if (!tx_ring_empty()) {
+        tx_ring_push(data, len);
+        return;
+    }
     MALGRIND_STM32_ARDUINO_SERIAL.write(data, len);
 #elif defined(USE_HAL_DRIVER) && defined(HAL_UART_MODULE_ENABLED)
     UART_HandleTypeDef* const h = malgrind_stm32_uart();
-    if (h == nullptr || h->Instance == nullptr || h->gState != HAL_UART_STATE_READY) return;
+    if (h == nullptr || h->Instance == nullptr || h->gState != HAL_UART_STATE_READY) {
+        tx_ring_push(data, len);
+        return;
+    }
+    std::uint8_t batch[64]{};
+    bool drain_ok = true;
+    for (std::size_t drained = 0; drained < kTxRingSize;) {
+        const std::size_t n = tx_ring_peek(batch, sizeof(batch));
+        if (n == 0u) break;
+        if (HAL_UART_Transmit(h, batch, static_cast<std::uint16_t>(n), 100u) != HAL_OK) {
+            drain_ok = false;
+            break;
+        }
+        tx_ring_consume(n);
+        drained += n;
+    }
+    if (!drain_ok || !tx_ring_empty()) {
+        tx_ring_push(data, len);
+        return;
+    }
     std::size_t sent = 0;
     while (sent < len) {
         const std::size_t rem = len - sent;
