@@ -624,6 +624,84 @@ void v2_board_reset_restarts_and_keeps_monotonic_timestamps() {
     fs::remove_all(root);
 }
 
+void v2_small_out_of_order_timestamps_do_not_bump_epoch() {
+    const auto root = fresh("malgrind_session_ooo");
+    RunStore store(root / "runs");
+    Events ev;
+    auto source = std::make_unique<MemorySource>("ooo-mem");
+    auto* src = source.get();
+    auto writer = store.create({.name = "ooo"});
+    auto session = Session::live(std::move(source), std::move(writer), {}, root / "project", ev.sink());
+
+    const std::uint32_t caps = kCapSamples | kCapHeap | kCapTasks | kCapAllocs | kCapErrors;
+    HelloPayload running{
+        .seq = 1,
+        .arch = Arch::Xtensa,
+        .ncores = 2,
+        .cpu_hz = 240'000'000,
+        .agent_ver = 2,
+        .caps = caps,
+        .state = 1,
+        .rate_hz = 500,
+        .analyses = caps,
+    };
+    src->push(make_hello_frame(running));
+
+    const AllocEvent allocs[] = {
+        {.op = 0, .t_ms = 10000, .addr = 0x3f801000, .size = 64, .depth = 1, .pcs = {0x400d1000}},
+        {.op = 0, .t_ms = 9950, .addr = 0x3f802000, .size = 128, .depth = 1, .pcs = {0x400d2000}},
+        {.op = 0, .t_ms = 10100, .addr = 0x3f803000, .size = 32, .depth = 1, .pcs = {0x400d3000}},
+    };
+    src->push(make_allocs_frame(2, allocs));
+
+    const HeapRegion h[] = {{kHeapInternal, 200'000, 120'000, 100'000, 64'000}};
+    src->push(make_heap_frame(3, 10200, h));
+
+    ErrorEvent e1{.seq = 4, .t_ms = 10050, .code = kErrHeapCorrupt, .arg = 1, .name = {}, .depth = 0, .pcs = {}};
+    ErrorEvent e2{.seq = 5, .t_ms = 10020, .code = kErrHeapCorrupt, .arg = 2, .name = {}, .depth = 0, .pcs = {}};
+    ErrorEvent e3{.seq = 6, .t_ms = 10300, .code = kErrHeapCorrupt, .arg = 3, .name = {}, .depth = 0, .pcs = {}};
+    std::memcpy(e1.name, "e1", 2);
+    std::memcpy(e2.name, "e2", 2);
+    std::memcpy(e3.name, "e3", 2);
+    src->push(make_error_frame(e1));
+    src->push(make_error_frame(e2));
+    src->push(make_error_frame(e3));
+
+    assert(wait_for([&] {
+        const auto mc = json::parse(session->memcheck_json());
+        const auto mem = json::parse(session->memory_json(kAll));
+        return mc["live_allocs"] == 3 && mc["errors"].size() == 3 && mem["regions"].size() == 1 &&
+               mem["regions"][0]["series"].size() == 1;
+    }));
+
+    const auto mem_initial = json::parse(session->memory_json(kAll));
+    assert(mem_initial["regions"][0]["series"][0][0] == 10200);
+
+    const auto mc = json::parse(session->memcheck_json());
+    assert(mc["errors"][0]["t_ms"] == 10020 && mc["errors"][1]["t_ms"] == 10050 && mc["errors"][2]["t_ms"] == 10300);
+
+    const auto mc_at_9960 = json::parse(session->memcheck_json(9960ms));
+    assert(mc_at_9960["live_allocs"] == 1 && mc_at_9960["live_bytes"] == 128);
+    const auto mc_at_10000 = json::parse(session->memcheck_json(10000ms));
+    assert(mc_at_10000["live_allocs"] == 2 && mc_at_10000["live_bytes"] == 192);
+
+    // Without HELLO reset: > 5 s backward jump bumps epoch to max_adjusted_target_ms_ (10300); exact 5 s does not.
+    src->push(make_heap_frame(7, 500, h));  // 10200 - 500 = 9700 > 5000 -> bump -> 10300 + 500 = 10800
+    src->push(make_heap_frame(8, 6000, h)); // 10300 + 6000 = 16300
+    src->push(make_heap_frame(9, 1000, h)); // 6000 - 1000 == 5000 -> no bump -> 10300 + 1000 = 11300
+
+    assert(wait_for([&] {
+        const auto mem = json::parse(session->memory_json(kAll));
+        return mem["regions"].size() == 1 && mem["regions"][0]["series"].size() == 4;
+    }));
+    const auto mem_final = json::parse(session->memory_json(kAll));
+    const auto& pts = mem_final["regions"][0]["series"];
+    assert(pts[0][0] == 10200 && pts[1][0] == 10800 && pts[2][0] == 11300 && pts[3][0] == 16300);
+
+    session.reset();
+    fs::remove_all(root);
+}
+
 #ifndef _WIN32
 void pty_serial_records_live() {
     const auto root = fresh("malgrind_session_pty");
@@ -660,6 +738,7 @@ int main() {
     v2_stop_from_initially_sampling_stays_stopped();
     v2_memcheck_allocs_errors_and_replay();
     v2_board_reset_restarts_and_keeps_monotonic_timestamps();
+    v2_small_out_of_order_timestamps_do_not_bump_epoch();
 #ifndef _WIN32
     pty_serial_records_live();
 #endif

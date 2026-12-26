@@ -324,7 +324,6 @@ void on_alloc_failed(size_t size, uint32_t /*caps*/, const char* function_name) 
     if (!guard.active) return;
 
     ErrorEvent ev{};
-    ev.t_ms = hook_time_ms();
     ev.code = kErrAllocFailed;
     ev.arg = clamp_u32(size);
     const char* task_name = xTaskGetCurrentTaskHandle() ? pcTaskGetName(nullptr) : nullptr;
@@ -332,6 +331,7 @@ void on_alloc_failed(size_t size, uint32_t /*caps*/, const char* function_name) 
     ev.depth = static_cast<std::uint8_t>(capture_backtrace(ev.pcs, kMaxDepth, 0));
 
     portENTER_CRITICAL(&g_event_mux);
+    ev.t_ms = hook_time_ms();
     (void)g_events.push_error(ev);
     portEXIT_CRITICAL(&g_event_mux);
 }
@@ -1128,12 +1128,12 @@ extern "C" void esp_heap_trace_alloc_hook(void* ptr, size_t size, uint32_t /*cap
 
     AllocEvent ev{};
     ev.op = 0;
-    ev.t_ms = hook_time_ms();
     ev.addr = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(ptr));
     ev.size = clamp_u32(size);
     ev.depth = static_cast<std::uint8_t>(capture_backtrace(ev.pcs, kMaxDepth, 0));
 
     portENTER_CRITICAL(&g_event_mux);
+    ev.t_ms = hook_time_ms();
     (void)g_events.push_alloc(ev);
     portEXIT_CRITICAL(&g_event_mux);
 }
@@ -1147,12 +1147,12 @@ extern "C" void esp_heap_trace_free_hook(void* ptr) {
 
     AllocEvent ev{};
     ev.op = 1;
-    ev.t_ms = hook_time_ms();
     ev.addr = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(ptr));
     ev.size = 0;
     ev.depth = 0;
 
     portENTER_CRITICAL(&g_event_mux);
+    ev.t_ms = hook_time_ms();
     (void)g_events.push_alloc(ev);
     portEXIT_CRITICAL(&g_event_mux);
 }

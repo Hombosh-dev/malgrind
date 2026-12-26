@@ -154,11 +154,12 @@ void Session::bump_target_epoch() {
 }
 
 std::uint32_t Session::normalize_target_ms(TargetStream stream, std::uint32_t raw_t_ms) {
+    constexpr std::uint32_t kResetJumpMs = 5000;
     auto& last = last_raw_target_ms_[static_cast<std::size_t>(stream)];
-    if (last && raw_t_ms < *last) {
+    if (last && raw_t_ms < *last && (*last - raw_t_ms) > kResetJumpMs) {
         bump_target_epoch();
     }
-    last = raw_t_ms;
+    last = last ? std::max(*last, raw_t_ms) : raw_t_ms;
     const std::uint32_t adjusted = saturating_add_u32(target_epoch_ms_, raw_t_ms);
     max_adjusted_target_ms_ = std::max(max_adjusted_target_ms_, adjusted);
     return adjusted;
