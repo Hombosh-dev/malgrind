@@ -465,8 +465,11 @@ public:
     }
 
     [[nodiscard]] std::string project_problem(const ProjectInfo& project, const std::string& env) const override {
-        if (const auto platform = project.platforms.find(env);
-            platform != project.platforms.end() && !platform->second.starts_with("ststm32")) {
+        const auto platform = project.platforms.find(env);
+        if (platform == project.platforms.end() || platform->second.empty()) {
+            return std::format("environment '{}' has no platform: STM32 supports platform ststm32 only", env);
+        }
+        if (!platform->second.starts_with("ststm32")) {
             return std::format("environment '{}' uses platform '{}': STM32 supports platform ststm32 only",
                                env, platform->second);
         }
@@ -868,8 +871,7 @@ std::optional<std::uint32_t> parse_openocd_flash_size_bytes(std::string_view out
         if (!line.empty() && !is_openocd_error_reply(line)) {
             const std::string lower = lower_ascii(line);
             std::size_t search_from = 0;
-            while (const auto at = lower.find("size", search_from)) {
-                if (at == std::string::npos) break;
+            for (std::size_t at = 0; (at = lower.find("size", search_from)) != std::string::npos;) {
                 search_from = at + 4;
                 if (at > 0 && std::isalnum(static_cast<unsigned char>(lower[at - 1]))) continue;
                 std::size_t p = at + 4;

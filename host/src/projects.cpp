@@ -88,6 +88,7 @@ fs::path ProjectStore::clone_dir(std::string_view id) const {
 }
 
 ProjectMeta ProjectStore::create(ProjectMeta meta, const fs::path& elf) {
+    std::scoped_lock lock(mutex_);
     const auto base = "p-" + utc_now("%Y%m%d-%H%M%S");
     fs::path dir;
     for (int n = 1;; ++n) { // create_directory is the atomic claim of an id
@@ -111,6 +112,7 @@ ProjectMeta ProjectStore::create(ProjectMeta meta, const fs::path& elf) {
 }
 
 std::vector<ProjectMeta> ProjectStore::list() const {
+    std::scoped_lock lock(mutex_);
     std::vector<ProjectMeta> projects;
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(root_, ec))
@@ -121,11 +123,13 @@ std::vector<ProjectMeta> ProjectStore::list() const {
 }
 
 std::optional<ProjectMeta> ProjectStore::get(std::string_view id) const {
+    std::scoped_lock lock(mutex_);
     const auto dir = dir_of(id);
     return dir ? read_project_file(*dir) : std::nullopt;
 }
 
 std::optional<ProjectMeta> ProjectStore::update(std::string_view id, const ProjectUpdate& change) {
+    std::scoped_lock lock(mutex_);
     const auto dir = dir_of(id);
     auto meta = dir ? read_project_file(*dir) : std::nullopt;
     if (!meta) return std::nullopt;
@@ -139,6 +143,7 @@ std::optional<ProjectMeta> ProjectStore::update(std::string_view id, const Proje
 }
 
 bool ProjectStore::remove(std::string_view id) {
+    std::scoped_lock lock(mutex_);
     const auto dir = dir_of(id);
     std::error_code ec;
     return dir && fs::exists(*dir, ec) && fs::remove_all(*dir, ec) > 0;

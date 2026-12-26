@@ -50,6 +50,9 @@ public:
 
     [[nodiscard]] bool live() const { return live_; } // false once the board stopped sending, and for replays
     [[nodiscard]] std::string run_id() const { return run_id_; }
+    // Updates name/notes through the live run's RunWriter (thread-safe). Returns nullopt for replay sessions.
+    [[nodiscard]] std::optional<RunMeta> update_meta(const std::optional<std::string>& name,
+                                                     const std::optional<std::string>& notes);
 
     // nullopt until the target is known (first sample frame or HELLO beacon).
     [[nodiscard]] std::optional<std::string> snapshot(std::optional<unsigned> core, Aggregator::Ms window,
@@ -106,7 +109,7 @@ private:
     bool search_elf_;
     std::filesystem::path home_;
     std::string run_id_;
-    std::optional<RunWriter> writer_; // only touched by the reader thread (and by replay before it returns)
+    std::optional<RunWriter> writer_; // internally synchronized; emplaced in live() before thread_ starts, absent in replay()
     bool recording_ = true;
     std::uint64_t large_run_bytes_ = kLargeRunBytes;
     std::atomic<std::uint16_t> desired_rate_hz_{0};

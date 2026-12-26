@@ -270,7 +270,13 @@ private:
         }
         if (cmd == "update") {
             const auto id = str_arg(req, "run");
-            const auto meta = store_.update(id, opt_str_arg(req, "name"), opt_str_arg(req, "notes"));
+            const auto name = opt_str_arg(req, "name");
+            const auto notes = opt_str_arg(req, "notes");
+            std::optional<RunMeta> meta;
+            if (const auto cur = current(); cur && cur->run_id() == id) {
+                meta = cur->update_meta(name, notes);
+            }
+            if (!meta) meta = store_.update(id, name, notes);
             if (!meta) throw std::runtime_error("no such run: " + id);
             return *meta;
         }

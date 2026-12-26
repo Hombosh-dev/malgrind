@@ -283,8 +283,7 @@ std::optional<std::uint32_t> parse_size_for_keyword(std::string_view output, std
         if (!line.empty() && !is_openocd_error_reply(line)) {
             const std::string lower = lower_ascii(line);
             std::size_t search_from = 0;
-            while (const auto at = lower.find(keyword, search_from)) {
-                if (at == std::string::npos) break;
+            for (std::size_t at = 0; (at = lower.find(keyword, search_from)) != std::string::npos;) {
                 search_from = at + keyword.size();
                 if (at > 0 && std::isalnum(static_cast<unsigned char>(lower[at - 1]))) continue;
                 std::size_t p = at + keyword.size();
@@ -519,8 +518,11 @@ public:
     }
 
     [[nodiscard]] std::string project_problem(const ProjectInfo& project, const std::string& env) const override {
-        if (const auto platform = project.platforms.find(env);
-            platform != project.platforms.end() && !is_raspberrypi_platform(platform->second)) {
+        const auto platform = project.platforms.find(env);
+        if (platform == project.platforms.end() || platform->second.empty()) {
+            return std::format("environment '{}' has no platform: RP2040 supports raspberrypi platforms only", env);
+        }
+        if (!is_raspberrypi_platform(platform->second)) {
             return std::format("environment '{}' uses platform '{}': RP2040 supports raspberrypi platforms only",
                                env, platform->second);
         }

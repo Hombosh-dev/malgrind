@@ -229,6 +229,26 @@ void armv6m_arch_and_write_error_safety() {
     fs::remove_all(root);
 }
 
+void writer_update_persists_across_append_and_finish() {
+    const auto root = fresh_root("malgrind_store_writer_update");
+    RunStore store(root);
+    std::string id;
+    {
+        auto w = store.create({.name = "initial", .notes = "before"});
+        id = w.meta().id;
+        w.append(10, kAb);
+        const auto updated = w.update("renamed-live", "kept-notes");
+        assert(updated.name == "renamed-live" && updated.notes == "kept-notes");
+        w.append(1100, kAb); // triggers the 1-second meta.json flush
+        const auto mid = store.get(id);
+        assert(mid && mid->name == "renamed-live" && mid->notes == "kept-notes" && mid->duration_ms == 1100);
+        w.finish(1200);
+    }
+    const auto final = store.get(id);
+    assert(final && final->name == "renamed-live" && final->notes == "kept-notes" && final->duration_ms == 1200);
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -242,5 +262,6 @@ int main() {
     device_id_roundtrip_and_legacy_meta();
     bytes_tracked_across_writes();
     armv6m_arch_and_write_error_safety();
+    writer_update_persists_across_append_and_finish();
     std::puts("store ok");
 }

@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -56,14 +58,17 @@ public:
     void set_target(Arch arch, unsigned ncores, double cpu_mhz);
     void set_elf(const std::filesystem::path& elf); // copies it into the run directory
     void finish(std::uint64_t duration_ms);
-    [[nodiscard]] const RunMeta& meta() const { return meta_; }
-    [[nodiscard]] std::uint64_t bytes() const { return frames_bytes_ + elf_bytes_ + meta_bytes_; }
+    RunMeta update(std::optional<std::string> name, std::optional<std::string> notes);
+    [[nodiscard]] RunMeta meta() const;
+    [[nodiscard]] std::uint64_t bytes() const;
 
 private:
     friend class RunStore;
     RunWriter(std::filesystem::path dir, RunMeta meta);
-    void save();
+    void save_unlocked();
+    [[nodiscard]] std::uint64_t bytes_unlocked() const { return frames_bytes_ + elf_bytes_ + meta_bytes_; }
 
+    mutable std::unique_ptr<std::mutex> mutex_ = std::make_unique<std::mutex>();
     std::filesystem::path dir_;
     RunMeta meta_;
     std::ofstream frames_;

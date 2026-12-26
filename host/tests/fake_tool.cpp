@@ -179,7 +179,8 @@ int run_git(const std::vector<std::string>& args) {
         return 0;
     }
     fs::create_directories(dest / "firmware/x", ec);
-    std::ofstream(dest / "firmware/x/platformio.ini", std::ios::binary) << "[env:a]\n";
+    std::ofstream(dest / "firmware/x/platformio.ini", std::ios::binary)
+        << "[env:a]\nplatform = espressif32\nframework = espidf\n";
     return 0;
 }
 

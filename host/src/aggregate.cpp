@@ -179,7 +179,7 @@ std::string Aggregator::functions_json(std::optional<unsigned> core, Ms window, 
                           {"callers", top_counts(callers, kTopRelated)},
                           {"callees", top_counts(callees, kTopRelated)},
                           {"series", std::move(series)}}
-        .dump();
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string Aggregator::stats_json(Ms at) const {
@@ -198,8 +198,9 @@ std::string Aggregator::stats_json(Ms at) const {
     for (auto it = end; it != frames_.begin();) {
         --it;
         if (at - it->first > kStats) break;
-        per_core[it->second.core].insert(per_core[it->second.core].begin(), &*it);
+        per_core[it->second.core].push_back(&*it);
     }
+    for (auto& [_, frames] : per_core) std::ranges::reverse(frames);
 
     double hits_per_s = 0, overhead = 0;
     unsigned cores = 0;

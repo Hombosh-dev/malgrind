@@ -345,8 +345,12 @@ public:
             return "PlatformIO cannot build an ESP-IDF project in a folder whose path contains a space: " + os::to_utf8(project.dir);
         }
         // The agent is an ESP-IDF component for ESP32. Anything else would build and flash, and then simply show nothing.
-        if (const auto platform = project.platforms.find(env);
-            platform != project.platforms.end() && !platform->second.starts_with("espressif32")) {
+        const auto platform = project.platforms.find(env);
+        if (platform == project.platforms.end() || platform->second.empty()) {
+            return std::format("environment '{}' has no platform: malgrind supports ESP32 (platform espressif32) only",
+                               env);
+        }
+        if (!platform->second.starts_with("espressif32")) {
             return std::format("environment '{}' uses platform '{}': malgrind supports ESP32 (platform espressif32) only",
                                env, platform->second);
         }

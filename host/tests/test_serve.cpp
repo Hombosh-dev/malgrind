@@ -652,7 +652,7 @@ std::string settings_project(Harness& h) {
     fake_pio(h);
     const auto dir = h.root / "settings-proj";
     fs::create_directories(dir);
-    std::ofstream(dir / "platformio.ini") << "[env:a]\n[env:b]\n";
+    std::ofstream(dir / "platformio.ini") << "[env]\nplatform = espressif32\nframework = espidf\n[env:a]\n[env:b]\n";
     const auto added = add_project(h, {{"source", "folder"}, {"dir", os::to_utf8(dir)}});
     assert(added["ok"]);
     return added["result"]["id"];
@@ -1828,12 +1828,45 @@ void probe_run_end_to_end() {
     }
 }
 
+void update_while_live_survives_flush_and_stop() {
+    Harness h("malgrind_serve_live_upd");
+    const auto dev = h.plug("fake-port-live-upd", "usb-10c4-ea60-sn-lu1", "ttyUSB0");
+    const auto attached = h.call({{"cmd", "attach"}, {"port", dev.path}, {"name", "initial"}});
+    assert(attached["ok"]);
+    const std::string id = attached["result"]["run"]["id"];
+
+    h.source()->push(make_stream(1));
+    assert(wait_for([&] { return h.samples() == 4; }));
+
+    const auto upd = h.call({{"cmd", "update"}, {"run", id}, {"name", "renamed-live"}, {"notes", "kept-notes"}});
+    assert(upd["ok"] && upd["result"]["name"] == "renamed-live" && upd["result"]["notes"] == "kept-notes");
+
+    // Push past RunWriter::append's 1-second meta.json flush interval.
+    std::this_thread::sleep_for(1100ms);
+    h.source()->push(make_stream(1));
+    assert(wait_for([&] { return h.samples() == 8; }));
+
+    const auto live_runs = h.runs();
+    assert(live_runs.size() == 1 && live_runs[0]["id"] == id && live_runs[0]["live"] == true);
+    assert(live_runs[0]["name"] == "renamed-live" && live_runs[0]["notes"] == "kept-notes");
+
+    assert(h.call({{"cmd", "stop"}})["ok"]);
+    const auto done_runs = h.runs();
+    assert(done_runs.size() == 1 && done_runs[0]["name"] == "renamed-live" && done_runs[0]["notes"] == "kept-notes");
+    assert(done_runs[0]["duration_ms"].get<unsigned>() >= 1000);
+
+    RunStore store(h.root / "runs");
+    const auto stored = store.get(id);
+    assert(stored && stored->name == "renamed-live" && stored->notes == "kept-notes" && stored->duration_ms >= 1000);
+}
+
 } // namespace
 
 int main() {
     hello_and_runs();
     bad_input();
     attach_snapshot_stop();
+    update_while_live_survives_flush_and_stop();
     busy_port();
     probe_finds_agent();
     probe_lists_methods();

@@ -95,8 +95,10 @@ void unsupported_projects_are_refused() {
     };
     assert(prepare("[env:a]\nplatform = espressif32\nframework = espidf\n", "a") == "ok");
     assert(prepare("[env:a]\nplatform = espressif32@6.9.0\nframework = arduino, espidf\n", "a") == "ok"); // IDF with Arduino as a component
-    assert(prepare("[env:a]\nboard = esp32dev\n", "a") == "ok"); // nothing said (extends, a shared section...): let the build decide
+    assert(contains(prepare("[env:a]\nboard = esp32dev\n", "a"), "platform"));
     assert(prepare("[env]\nframework = espidf\n[env:a]\nplatform = espressif32\n", "a") == "ok"); // the shared [env] section counts
+    assert(prepare("[env:base_stm]\nplatform = ststm32\nframework = stm32cube\n[env:a]\nextends = env:base_stm\n", "a") == "ok");
+    assert(prepare("[env:base_rp]\nplatform = raspberrypi\nframework = arduino\n[env:a]\nextends = env:base_rp\n", "a") == "ok");
     assert(contains(prepare("[env:a]\nplatform = espressif32\nframework = arduino\n", "a"), "arduino"));
     assert(contains(prepare("[env:a]\nplatform = espressif32\nframework = arduino\n[env:b]\nframework = espidf\n", "a"), "espidf")); // per env
     assert(prepare("[env:a]\nplatform = ststm32\nframework = stm32cube\n", "a") == "ok");
@@ -350,10 +352,79 @@ void esptool_program_package() {
     fs::remove_all(home);
 }
 
+void extends_and_comments() {
+    const auto dir = fresh("malgrind_pio_ext");
+    std::string why;
+
+    // Single-hop, multi-hop through a non-env section, child override, multi-parent and multi-line extends
+    write(dir / "platformio.ini",
+          "; full-line semicolon comment\n"
+          "# full-line hash comment\n"
+          "[platformio] ; section comment\n"
+          "default_envs = ; inline comment\n"
+          "  # comment inside multiline value\n"
+          "  leaf, child\n"
+          "[env]\n"
+          "board_build.mcu = fallback_mcu ; global fallback\n"
+          "[common] # shared non-env section\n"
+          "platform = ststm32 ; trailing semicolon\n"
+          "framework = stm32cube # trailing hash\n"
+          "board = nucleo_f401re\n"
+          "[env:mid]\n"
+          "extends = common\n"
+          "board = nucleo_f446re\n"
+          "[env:leaf] ; env header comment\n"
+          "extends = env:mid\n"
+          "board_build.mcu = stm32f446re\n"
+          "[env:first]\n"
+          "platform = raspberrypi\n"
+          "[env:second]\n"
+          "platform = espressif32\n"
+          "framework = arduino\n"
+          "[env:child]\n"
+          "extends =\n"
+          "  env:first,\n"
+          "  env:second\n"
+          "board = pico\n"
+          "[env:git_url]\n"
+          "platform = https://github.com/maxgerhardt/platform-raspberrypi.git#main ; keep #main fragment\n"
+          "framework = picosdk\n");
+    const auto p = read_project(dir, why);
+    assert(p);
+    assert(p->default_env == "leaf");
+    assert(p->platforms.at("leaf") == "ststm32");
+    assert(p->frameworks.at("leaf") == "stm32cube");
+    assert(p->boards.at("leaf") == "nucleo_f446re"); // mid overrides common
+    assert(p->mcus.at("leaf") == "stm32f446re"); // leaf overrides [env]
+    assert(p->boards.at("mid") == "nucleo_f446re");
+    assert(p->mcus.at("mid") == "fallback_mcu");
+    assert(p->platforms.at("child") == "raspberrypi"); // left-to-right precedence: env:first wins
+    assert(p->frameworks.at("child") == "arduino"); // falls through to env:second
+    assert(p->boards.at("child") == "pico");
+    assert(p->platforms.at("git_url") == "https://github.com/maxgerhardt/platform-raspberrypi.git#main");
+    assert(p->frameworks.at("git_url") == "picosdk");
+
+    // Cycle guard: 2-node cycle and self-cycle terminate and still fall back to [env]
+    write(dir / "platformio.ini",
+          "[env]\nplatform = espressif32\n"
+          "[env:a]\nextends = env:b\n"
+          "[env:b]\nextends = env:a\n"
+          "[env:self]\nextends = env:self\n");
+    const auto cyc = read_project(dir, why);
+    assert(cyc);
+    assert(cyc->platforms.at("a") == "espressif32");
+    assert(cyc->platforms.at("b") == "espressif32");
+    assert(cyc->platforms.at("self") == "espressif32");
+    assert(!cyc->frameworks.contains("a"));
+
+    fs::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
     read_envs();
+    extends_and_comments();
     unsupported_projects_are_refused();
     relative_paths_become_absolute();
     merge_keeps_user_keys();

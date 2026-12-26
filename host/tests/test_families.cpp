@@ -207,6 +207,24 @@ void project_matching_and_problems() {
     assert(family_for_project(*space_proj, "a", why) == nullptr);
     assert(contains(why, "space"));
 
+    // extends-inherited STM32 and RP2040 envs route to the right family (not ESP32)
+    write(dir / "platformio.ini",
+          "[common_stm]\nplatform = ststm32\nframework = stm32cube\n"
+          "[env:stm_child]\nextends = common_stm\n"
+          "[common_rp]\nplatform = raspberrypi\nframework = arduino\n"
+          "[env:rp_child]\nextends = common_rp\n");
+    const auto ext_proj = read_project(dir, why);
+    assert(ext_proj);
+    assert(family_for_project(*ext_proj, "stm_child", why) == &stm32_family() && why.empty());
+    assert(family_for_project(*ext_proj, "rp_child", why) == &rp2040_family() && why.empty());
+
+    // Missing platform is rejected by every family (never falls through to STM32/RP2040)
+    write(dir / "platformio.ini", "[env:a]\nboard = esp32dev\n[env:b]\nframework = espidf\n");
+    const auto no_plat = read_project(dir, why);
+    assert(no_plat);
+    assert(family_for_project(*no_plat, "a", why) == nullptr && contains(why, "no platform"));
+    assert(family_for_project(*no_plat, "b", why) == nullptr && contains(why, "no platform"));
+
     fs::remove_all(dir);
 }
 
@@ -751,6 +769,8 @@ void stm32_helpers_and_mocked_flash_ops() {
     assert(parse_openocd_flash_size_bytes("flash size = 512kbytes\n") == 512u * 1024u);
     assert(parse_openocd_flash_size_bytes("flash size: 256 KB") == 256u * 1024u);
     assert(parse_openocd_flash_size_bytes("flash size = 1 MB") == 1024u * 1024u);
+    assert(parse_openocd_flash_size_bytes("size: 512KB") == 512u * 1024u);
+    assert(parse_openocd_flash_size_bytes("size = 0x80000") == 0x80000u);
     assert(!parse_openocd_flash_size_bytes("flash 'stm32f4x' found at 0x08000000"));
     assert(!parse_openocd_flash_size_bytes("size 0"));
     assert(!parse_openocd_flash_size_bytes("Error: flash probe failed"));
@@ -1067,8 +1087,14 @@ void rp2040_helpers_and_flash_ops() {
            2097152u);
     assert(parse_rp2040_flash_size_bytes("flash size: 2048K\n") == 2048u * 1024u);
     assert(parse_rp2040_flash_size_bytes("flash size = 4MB\n") == 4u * 1024u * 1024u);
+    assert(parse_rp2040_flash_size_bytes("size: 2048K") == 2048u * 1024u);
+    assert(parse_rp2040_flash_size_bytes("flash size: 4MB") == 4u * 1024u * 1024u);
     assert(!parse_rp2040_flash_size_bytes("flash size: 0"));
     assert(!parse_rp2040_flash_size_bytes("Error: flash probe failed"));
+
+    const auto parsed_col0 =
+        parse_picotool_info("Device Information\n type: RP2040\n size: 16K\n flash size: 2048K\n");
+    assert(parsed_col0.has_value() && parsed_col0->flash_bytes == 2048u * 1024u);
 
     const auto parsed_pico = parse_picotool_info(
         "Program Information\n"

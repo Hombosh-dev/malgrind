@@ -12,6 +12,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -62,6 +63,7 @@ public:
 
 private:
     [[nodiscard]] std::optional<std::filesystem::path> dir_of(std::string_view id) const;
+    mutable std::mutex mutex_;
     std::filesystem::path root_;
 };
 

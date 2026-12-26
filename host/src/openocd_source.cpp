@@ -460,12 +460,25 @@ void OpenOcdSource::sample_loop() {
                         (void)ocd_->call(std::format("targets {}", targets[c]), timeout_ms);
                     }
                     (void)ocd_->call("halt", timeout_ms);
+                    struct ResumeGuard {
+                        OpenOcd& ocd;
+                        int timeout_ms;
+                        bool active = true;
+                        ~ResumeGuard() {
+                            if (!active) return;
+                            try {
+                                (void)ocd.call("resume", timeout_ms);
+                            } catch (...) {
+                            }
+                        }
+                    } resume_guard{*ocd_, timeout_ms};
                     const auto reply = ocd_->call("capture { reg pc }", timeout_ms);
                     if (const auto raw = parse_openocd_pc(reply); raw && *raw != 0) {
                         const std::uint32_t pc = map_sampled_pc(*raw);
                         profiler->record(c, &pc, 1, 0);
                         pending_samples = true;
                     }
+                    resume_guard.active = false;
                     (void)ocd_->call("resume", timeout_ms);
                 }
             }

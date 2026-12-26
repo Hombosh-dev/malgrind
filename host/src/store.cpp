@@ -127,23 +127,25 @@ void to_json(nlohmann::json& j, const RunMeta& m) {
 }
 
 RunWriter::RunWriter(fs::path dir, RunMeta meta)
-    : dir_(std::move(dir)),
+    : mutex_(std::make_unique<std::mutex>()),
+      dir_(std::move(dir)),
       meta_(std::move(meta)),
       frames_(dir_ / "frames.mlg", std::ios::binary | std::ios::app),
       frames_bytes_(file_size_or_zero(dir_ / "frames.mlg")),
       elf_bytes_(file_size_or_zero(dir_ / "firmware.elf")),
       meta_bytes_(file_size_or_zero(dir_ / "meta.json")) {
-    save();
+    save_unlocked();
 }
 
-void RunWriter::save() {
-    meta_.bytes = bytes();
+void RunWriter::save_unlocked() {
+    meta_.bytes = bytes_unlocked();
     write_meta(dir_, meta_);
     meta_bytes_ = file_size_or_zero(dir_ / "meta.json");
-    meta_.bytes = bytes();
+    meta_.bytes = bytes_unlocked();
 }
 
 void RunWriter::append(std::uint32_t t_ms, std::span<const std::uint8_t> bytes) {
+    std::scoped_lock lock(*mutex_);
     std::uint64_t added = 0;
     while (!bytes.empty()) { // one record holds at most 65535 bytes
         const auto n = std::min<std::size_t>(bytes.size(), 0xffff);
@@ -157,29 +159,50 @@ void RunWriter::append(std::uint32_t t_ms, std::span<const std::uint8_t> bytes) 
     if (!frames_) throw std::runtime_error("failed to write frames.mlg");
     frames_bytes_ += added;
     meta_.duration_ms = t_ms;
-    meta_.bytes = this->bytes();
+    meta_.bytes = bytes_unlocked();
     if (t_ms - last_saved_ms_ >= 1000) {
         last_saved_ms_ = t_ms;
-        save();
+        save_unlocked();
     }
 }
 
 void RunWriter::set_target(Arch arch, unsigned ncores, double cpu_mhz) {
+    std::scoped_lock lock(*mutex_);
     meta_.arch = arch, meta_.ncores = ncores, meta_.cpu_mhz = cpu_mhz;
-    save();
+    save_unlocked();
 }
 
 void RunWriter::set_elf(const fs::path& elf) {
+    std::scoped_lock lock(*mutex_);
     std::error_code ec;
     fs::copy_file(elf, dir_ / "firmware.elf", fs::copy_options::overwrite_existing, ec);
     meta_.has_elf = !ec;
     elf_bytes_ = file_size_or_zero(dir_ / "firmware.elf");
-    save();
+    save_unlocked();
 }
 
 void RunWriter::finish(std::uint64_t duration_ms) {
+    std::scoped_lock lock(*mutex_);
     meta_.duration_ms = duration_ms;
-    save();
+    save_unlocked();
+}
+
+RunMeta RunWriter::update(std::optional<std::string> name, std::optional<std::string> notes) {
+    std::scoped_lock lock(*mutex_);
+    if (name) meta_.name = std::move(*name);
+    if (notes) meta_.notes = std::move(*notes);
+    save_unlocked();
+    return meta_;
+}
+
+RunMeta RunWriter::meta() const {
+    std::scoped_lock lock(*mutex_);
+    return meta_;
+}
+
+std::uint64_t RunWriter::bytes() const {
+    std::scoped_lock lock(*mutex_);
+    return bytes_unlocked();
 }
 
 RunStore::RunStore(fs::path root) : root_(std::move(root)) { fs::create_directories(root_); }

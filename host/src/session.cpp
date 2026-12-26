@@ -47,9 +47,10 @@ std::unique_ptr<Session> Session::live(std::unique_ptr<ByteSource> source, RunWr
                                        fs::path project, Emit emit, std::uint64_t large_run_bytes, fs::path home) {
     std::unique_ptr<Session> s(
         new Session(std::move(emit), std::move(elf), std::move(project), true, std::move(home)));
-    s->run_id_ = writer.meta().id;
-    s->desired_rate_hz_ = writer.meta().settings
-        ? static_cast<std::uint16_t>(std::min(writer.meta().settings->rate_hz, 65535u))
+    const auto m = writer.meta();
+    s->run_id_ = m.id;
+    s->desired_rate_hz_ = m.settings
+        ? static_cast<std::uint16_t>(std::min(m.settings->rate_hz, 65535u))
         : std::uint16_t{0};
     s->writer_.emplace(std::move(writer));
     s->large_run_bytes_ = large_run_bytes;
@@ -71,6 +72,12 @@ std::unique_ptr<Session> Session::replay(const RunStore& store, std::string_view
 Session::~Session() {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
+}
+
+std::optional<RunMeta> Session::update_meta(const std::optional<std::string>& name,
+                                            const std::optional<std::string>& notes) {
+    if (!writer_) return std::nullopt;
+    return writer_->update(name, notes);
 }
 
 void Session::notice(std::string text) const { emit_({{"event", "notice"}, {"text", std::move(text)}}); }
